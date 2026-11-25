@@ -654,3 +654,27 @@ resource limits, output paths, playback integration and test commands.
 Multi-size manifests may carry `column_map`, one generated column count per logical frame. Version 2 requires this map; version 1 has no map and continues to use `default_columns`. The CSMV header version must match the manifest schema. All width variants remain in the asset, including those not selected by any frame. JSON and CSV-sidecar manifests use the same map.
 
 Playback follows the saved map by default, including after seeks. A manual size selection overrides the map until `follow_column_map()` (Rust) / `followColumnMap()` (JS) is called. `set_column_map()` / `setColumnMap()` applies a validated live map without changing the animation clock or playback state. Maps must match the frame count and contain only generated widths.
+
+### Loop discovery and repair engine
+
+`cascii::loop_smoothing` exposes loop discovery, seam analysis, portable repair plans, frame maps, and foreground-signal reconstruction. Callers provide decoded RGB frames plus cancellation/progress callbacks; the engine has no Tauri, licensing, project database, or GUI dependency. Pure analysis and planning work with `default-features = false`, including on WebAssembly.
+
+With the native `cli` feature, `interpolate_motion_bridge` uses FFmpeg to interpolate the middle pair of six context images. It returns numbered PNGs without either endpoint; callers control the workspace lifetime and can convert them at every requested ASCII width using the existing conversion APIs. This is a library API; a new interactive CLI command is not required to use it.
+
+```rust,no_run
+use cascii::loop_smoothing::{find_loop_suggestions, LoopControl};
+use std::path::PathBuf;
+
+# fn main() -> anyhow::Result<()> {
+let paths: Vec<PathBuf> = vec![]; // decoded source-image paths, in playback order
+let cancelled = || false;
+let progress = |percent: f32, message: &str| eprintln!("{percent:.0}% {message}");
+let control = LoopControl { cancelled: &cancelled, progress: &progress };
+let candidates = find_loop_suggestions(paths.len(), 30, |index| {
+    Ok(image::open(&paths[index])?.to_rgb8())
+}, &control)?;
+# Ok(())
+# }
+```
+
+Loop candidates retain chronological frame order and describe both end-to-start closure and abrupt internal joins. `LoopPlan` is independent of file formats: hosts can use its frame map for previews, new collections, or exports. Estimated scores should be checked in playback, especially when scenes differ strongly.
