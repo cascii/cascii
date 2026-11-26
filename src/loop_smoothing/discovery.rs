@@ -1,5 +1,5 @@
 //! Discover chronological loop ranges and internal seams without generating frames.
-use super::{LoopConfidence, LoopGap, LoopGapRepair, LoopSuggestion, LoopSuggestionKind, LoopSuggestionReport};
+use super::{LoopConfidence, LoopGapReport, LoopGap, LoopGapRepair, LoopSuggestion, LoopSuggestionKind, LoopSuggestionReport};
 use image::RgbImage;
 use std::collections::BTreeSet;
 use super::{LoopControl, recommended_count};
@@ -183,6 +183,27 @@ pub fn find_loop_suggestions(frame_count:usize,fps:u32,mut frame:impl FnMut(usiz
     discover(&frames,fps,control).map_err(anyhow::Error::msg)
 }
 
+/// Review every consecutive pair and return every large gap. Only one previous
+/// descriptor and the scalar distance sequence are retained during the review.
+pub fn find_transition_gaps(frame_count:usize,fps:u32,mut frame:impl FnMut(usize)->anyhow::Result<RgbImage>,control:&LoopControl<'_>) -> anyhow::Result<LoopGapReport> {
+    control.check()?;
+    anyhow::ensure!((2..=1_000_000).contains(&frame_count) && (1..=1000).contains(&fps),"Invalid animation length or frame rate");
+    let mut previous=None;let mut adjacent=Vec::with_capacity(frame_count-1);
+    for index in 0..frame_count {
+        control.check()?;
+        let image=frame(index)?;
+        anyhow::ensure!(image.width()>0 && image.height()>0,"Empty source frame");
+        let image=image::imageops::resize(&image,16,16,image::imageops::FilterType::Triangle);
+        if let Some(last)=previous {adjacent.push(distance(&last,&image));}
+        previous=Some(image);
+        if index.is_multiple_of(8) {(control.progress)(index as f32/frame_count as f32*90.0,&format!("Checking frame {} / {}",index+1,frame_count));}
+    }
+    let typical=median(&mut adjacent.clone());
+    let gaps=gap_list(&adjacent,typical,fps);
+    control.check()?;(control.progress)(100.0,"Frame gap review complete");
+    Ok(LoopGapReport {frame_count,fps,gaps})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +253,20 @@ mod tests {
         let candidate=analysis.candidate(0,5);
         assert_eq!(candidate.confidence,LoopConfidence::Low);
         assert!(candidate.reason.contains("direction"));
+    }
+}
+
+#[cfg(test)]
+mod gap_scan_tests {
+    use super::*;
+    #[test]
+    fn consecutive_review_returns_all_gaps_including_the_end_of_the_animation() {
+        let report=find_transition_gaps(1100,30,|index| {
+            let value=if (index/10)%2==0 {0} else {255};
+            Ok(RgbImage::from_pixel(16,16,image::Rgb([value;3])))
+        },&LoopControl {cancelled:&||false,progress:&|_,_|{}}).unwrap();
+        assert_eq!(report.gaps.len(),109);assert_eq!(report.gaps.first().unwrap().after_frame,9);assert_eq!(report.gaps.last().unwrap().after_frame,1089);
+        let cancelled=find_transition_gaps(10,30,|_|panic!("cancelled scan cannot load frames"),&LoopControl {cancelled:&||true,progress:&|_,_|{}});
+        assert!(cancelled.is_err());
     }
 }

@@ -22,6 +22,7 @@ pub fn total_bridges(edit: &LoopPlan) -> usize {edit.repairs.iter().fold(edit.br
 pub fn validate_plan(count: usize, edit: &LoopPlan) -> anyhow::Result<()> {
     if edit.before_frame_count!=count || edit.start>=edit.end || edit.end>=count || edit.bridge_count>MAX_BRIDGE_FRAMES || edit.repairs.len()>32 {anyhow::bail!("Loop edit no longer matches this collection");}
     if edit.output==LoopSmoothOutput::InsertRepeat && !edit.repairs.is_empty() {anyhow::bail!("Internal repairs require a looping clip");}
+    if edit.output==LoopSmoothOutput::RepairGaps && (edit.bridge_count!=0 || edit.start!=0 || edit.end+1!=count) {anyhow::bail!("Gap repair must retain the full animation without a closing bridge");}
     let mut previous=None;
     for repair in &edit.repairs {
         if repair.after_frame<edit.start || repair.after_frame>=edit.end || repair.frames>MAX_BRIDGE_FRAMES || previous.is_some_and(|index|repair.after_frame<=index) {anyhow::bail!("Invalid or duplicate internal transition repair");}
@@ -43,6 +44,7 @@ pub fn frame_map(count: usize, edit: &LoopPlan) -> anyhow::Result<Vec<FrameOrigi
     let closure=(bridge..bridge+edit.bridge_count).map(FrameOrigin::Bridge);
     Ok(match edit.output {
         LoopSmoothOutput::Loop => cycle.into_iter().chain(closure).collect(),
+        LoopSmoothOutput::RepairGaps => cycle,
         LoopSmoothOutput::InsertRepeat => (0..=edit.end).map(FrameOrigin::Original).chain(closure).chain(cycle).chain((edit.end+1..count).map(FrameOrigin::Original)).collect(),
     })
 }
@@ -72,4 +74,14 @@ pub fn bridge_columns(plan:&LoopPlan,index:usize,available:&[u32],columns:impl F
     let t=(step+1) as f64/(count+1) as f64;
     let wanted=f64::from(columns(left))*(1.0-t)+f64::from(columns(right))*t;
     Ok(*available.iter().min_by(|a,b|(f64::from(**a)-wanted).abs().total_cmp(&(f64::from(**b)-wanted).abs())).unwrap())
+}
+
+#[cfg(test)]
+mod gap_repair_tests {
+    use super::*;
+    #[test]
+    fn gap_repairs_insert_between_neighbors_without_trimming_or_repeating() {
+        let plan=LoopPlan {before_frame_count:4,start:0,end:3,bridge_count:0,repairs:vec![LoopGapRepair {after_frame:1,frames:2}],output:LoopSmoothOutput::RepairGaps};
+        assert_eq!(frame_map(4,&plan).unwrap(),vec![FrameOrigin::Original(0),FrameOrigin::Original(1),FrameOrigin::Bridge(0),FrameOrigin::Bridge(1),FrameOrigin::Original(2),FrameOrigin::Original(3)]);
+    }
 }

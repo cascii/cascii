@@ -6,7 +6,7 @@ mod plan;
 #[cfg(feature="cli")]
 mod motion;
 pub use models::*;
-pub use discovery::find_loop_suggestions;
+pub use discovery::{find_loop_suggestions,find_transition_gaps};
 pub use plan::{LoopPlan,FrameOrigin,frame_map,validate_plan,total_bridges,preview_regions,bridge_columns};
 #[cfg(feature="cli")]
 pub use motion::interpolate_motion_bridge;

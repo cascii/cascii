@@ -13,6 +13,7 @@ pub enum LoopSmoothOutput {
     Loop,
     #[default]
     InsertRepeat,
+    RepairGaps,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +57,15 @@ pub struct LoopGap {
     pub difference: f64,
     pub normal_difference: f64,
     pub suggested_frames: usize,
+}
+
+/// All anomalous consecutive-frame joins, without loop-candidate ranking.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopGapReport {
+    pub frame_count: usize,
+    pub fps: u32,
+    pub gaps: Vec<LoopGap>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
