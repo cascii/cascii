@@ -106,6 +106,7 @@ pub mod convert;
 pub mod crop;
 pub mod frame;
 pub mod multisize;
+pub mod loop_smoothing;
 #[cfg(feature = "cli")]
 mod multisize_io;
 #[cfg(feature = "cli")]
