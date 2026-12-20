@@ -29,9 +29,11 @@ fn run(command:&mut Command,log:&Path,control:&LoopControl<'_>) -> Result<()> {
 pub fn interpolate_motion_bridge(context:&[RgbImage;6],frames:usize,work:&Path,config:&FfmpegConfig,control:&LoopControl<'_>) -> Result<PathBuf> {
     control.check()?;
     ensure!(frames<=120,"At most 120 frames per bridge are supported");
-    let input=work.join("input");let output=work.join("bridges");
+    fs::create_dir_all(work)?;
+    let job = tempfile::tempdir_in(work)?;
+    let input=job.path().join("input");let output=job.path().join("bridges");
     fs::create_dir_all(&input)?;fs::create_dir_all(&output)?;
-    if frames==0 {return Ok(output);}
+    if frames==0 {return Ok(job.keep().join("bridges"));}
     let dimensions=context[0].dimensions();
     ensure!(dimensions.0>=32 && dimensions.1>=32 && dimensions.0<=4096 && dimensions.1<=4096 && context.iter().all(|image|image.dimensions()==dimensions),"Motion context images must have matching dimensions between 32 and 4096 pixels");
     for (position,image) in context.iter().enumerate() {
@@ -42,9 +44,10 @@ pub fn interpolate_motion_bridge(context:&[RgbImage;6],frames:usize,work:&Path,c
     let filter=format!("minterpolate=fps={multiplier}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:mb_size=8:vsbmc=1:search_param=64:scd=none,select=between(n\\,{}\\,{})",2*multiplier+1,3*multiplier-1);
     let mut command=Command::new(config.ffmpeg_path.as_deref().unwrap_or_else(||Path::new("ffmpeg")));
     command.args(["-hide_banner","-loglevel","error","-nostdin","-y","-framerate","1","-i"]).arg(input.join("frame_%06d.png")).args(["-vf",&filter,"-fps_mode","passthrough","-frames:v",&frames.to_string(),"-start_number","0"]).arg(output.join("frame_%06d.png"));
-    run(&mut command,&work.join("ffmpeg.log"),control)?;
+    run(&mut command,&job.path().join("ffmpeg.log"),control)?;
     for index in 0..frames {ensure!(output.join(format!("frame_{index:06}.png")).is_file(),"FFmpeg did not generate the requested number of bridge frames");}
-    Ok(output)
+    fs::remove_dir_all(input)?;
+    Ok(job.keep().join("bridges"))
 }
 
 #[cfg(test)]
