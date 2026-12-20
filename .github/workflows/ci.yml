@@ -58,6 +58,17 @@ jobs:
       - name: Run tests
         run: cargo test --verbose
       
+      - name: Test portable library and check WebAssembly
+        if: matrix.rust == 'stable' && runner.os == 'Linux'
+        run: |
+          cargo test --locked --no-default-features
+          rustup target add wasm32-unknown-unknown
+          cargo check --locked --no-default-features --target wasm32-unknown-unknown
+
+      - name: Compile Metal backend
+        if: matrix.rust == 'stable' && runner.os == 'macOS'
+        run: cargo check --locked --features metal
+
       - name: Build examples
         run: |
           cargo build --example simple_image

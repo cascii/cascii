@@ -50,7 +50,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-cascii = "0.1"
+cascii = "0.35"
 ```
 
 ### In the browser (wasm)
@@ -59,7 +59,7 @@ Disabling the default `cli` feature drops the filesystem/ffmpeg pipeline and its
 
 ```toml
 [dependencies]
-cascii = { version = "0.31", default-features = false }
+cascii = { version = "0.35", default-features = false }
 ```
 
 The core exposes the in-memory single-image API in the `frame` module — no filesystem, no subprocesses, no threads:
@@ -678,3 +678,26 @@ let candidates = find_loop_suggestions(paths.len(), 30, |index| {
 ```
 
 Loop candidates retain chronological frame order and describe both end-to-start closure and abrupt internal joins. `LoopPlan` is independent of file formats: hosts can use its frame map for previews, new collections, or exports. Estimated scores should be checked in playback, especially when scenes differ strongly.
+
+## Conversion and migration notes
+
+- The CLI rejects aliased source and destination directories. In the Rust API,
+  passing `keep_images = false` for in-place directory conversion still removes
+  source PNGs after success. Separate input directories are preserved.
+- Use a fresh destination for each clip. Video conversion replaces the files
+  it produces and preserves unrelated files. Reusing an old frame directory
+  can leave extra numbered frames from a longer clip.
+- Video extraction selects the width from `VideoOptions.columns`. The conversion
+  result and details file report that width. Directory conversion uses
+  `ConversionOptions.columns`. Generated `frame_` numbers of at least four
+  digits sort numerically even past 9999. Short names retain lexical order.
+- Use a nonempty printable ASCII ramp and a finite positive font ratio.
+  Single-size background fitting with color output also accepts an empty
+  ramp, which selects a space as the only candidate.
+  Foreground grids support up to 16,777,216 cells. CPU background fitting
+  limits the resized RGB buffer to 2,147,483,647 bytes. Metal allows 262,144
+  cells. Movie input frames must share a grid. Validate user-built frames
+  with `ImageFrame::try_cframe_bytes` before storing them.
+- Explicit `use_colors = Some(false)` renders white glyphs on black, including
+  frames with background colors. Leave the override unset for automatic color.
+  Identical visual loop matches now score exactly 1.0.
