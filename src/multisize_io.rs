@@ -180,5 +180,5 @@ impl AsciiConverter {
 fn read_staged_frame(root: &Path, manifest: &MultiSizeManifest, columns: u32, index: u32) -> Result<StoredFrame> {
     let variant = manifest.variant(columns)?;
     let bytes = fs::read(root.join(manifest.frame_path(columns, index, manifest.color)?))?;
-    crate::multisize::decode_frame_payload(&bytes, columns, variant.rows[index as usize], manifest.color)
+    crate::multisize::decode_payload(bytes.into(), columns, variant.rows[index as usize], manifest.color)
 }

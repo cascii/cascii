@@ -134,38 +134,52 @@ pub struct StoredFrame {
 impl StoredFrame {
     pub fn validate(&self, columns: u32, rows: u32, color: bool) -> Result<()> {
         ensure!(rows > 0 && columns > 0 && u64::from(columns) * u64::from(rows) <= MAX_FRAME_CELLS, "invalid frame dimensions");
-        let lines = self.text.strip_suffix('\n').unwrap_or(&self.text).split('\n').collect::<Vec<_>>();
-        ensure!(lines.len() == rows as usize && lines.iter().all(|line| line.len() == columns as usize && line.bytes().all(|byte| (32..=126).contains(&byte))), "text frame dimensions or characters do not match metadata");
+        let lines = self.text.strip_suffix('\n').unwrap_or(&self.text).split('\n');
+        let mut count = 0;
+        for line in lines {
+            ensure!(line.len() == columns as usize && line.bytes().all(|byte| (32..=126).contains(&byte)), "text frame dimensions or characters do not match metadata");
+            count += 1;
+        }
+        ensure!(count == rows as usize, "text frame dimensions or characters do not match metadata");
         ensure!(self.cframe.is_some() == color, "frame color payload does not match metadata");
         if let Some(bytes) = &self.cframe {
-            let decoded = decode_frame_payload(bytes, columns, rows, true)?;
-            ensure!(decoded.text == self.text, "text and color glyphs disagree");
+            let body = color_body(bytes, columns, rows)?;
+            let glyphs = self.text.bytes().filter(|&b| b != b'\n');
+            ensure!(self.text.ends_with('\n') && body.chunks_exact(4).map(|cell| cell[0]).eq(glyphs), "text and color glyphs disagree");
         }
         Ok(())
     }
 }
 
 pub fn decode_frame_payload(bytes: &[u8], columns: u32, rows: u32, color: bool) -> Result<StoredFrame> {
+    decode_payload(std::borrow::Cow::Borrowed(bytes), columns, rows, color)
+}
+
+pub(crate) fn decode_payload(bytes: std::borrow::Cow<'_, [u8]>, columns: u32, rows: u32, color: bool) -> Result<StoredFrame> {
     ensure!(rows > 0 && columns > 0 && u64::from(columns) * u64::from(rows) <= MAX_FRAME_CELLS, "invalid frame dimensions");
     if !color {
-        let frame = StoredFrame {text: std::str::from_utf8(bytes).context("invalid frame UTF-8")?.to_string(), cframe: None};
+        let frame = StoredFrame {text: String::from_utf8(bytes.into_owned()).context("invalid frame UTF-8")?, cframe: None};
         frame.validate(columns, rows, false)?;
         return Ok(frame);
     }
+    let body = color_body(&bytes, columns, rows)?;
+    let mut text = String::with_capacity(body.len() / 4 + rows as usize);
+    for row in body.chunks_exact(columns as usize * 4) {
+        text.extend(row.chunks_exact(4).map(|cell| char::from(cell[0])));
+        text.push('\n');
+    }
+    Ok(StoredFrame {text, cframe: Some(bytes.into_owned())})
+}
+
+// Both callers bound the grid before computing offsets.
+fn color_body(bytes: &[u8], columns: u32, rows: u32) -> Result<&[u8]> {
     let cells = columns as usize * rows as usize;
     let base = 8 + cells * 4;
     ensure!(bytes.len() >= base && read_u32(bytes, 0)? == columns && read_u32(bytes, 4)? == rows, "cframe dimensions or length mismatch");
     ensure!(bytes.len() == base || (bytes.len() == base + 1 + cells * 3 && bytes[base] == 1), "invalid cframe extension");
-    let mut text = String::with_capacity(cells + rows as usize);
-    for row in 0..rows as usize {
-        for col in 0..columns as usize {
-            let byte = bytes[8 + (row * columns as usize + col) * 4];
-            ensure!((32..=126).contains(&byte), "invalid cframe glyph");
-            text.push(byte as char);
-        }
-        text.push('\n');
-    }
-    Ok(StoredFrame {text, cframe: Some(bytes.to_vec())})
+    let body = &bytes[8..base];
+    ensure!(body.chunks_exact(4).all(|cell| (32..=126).contains(&cell[0])), "invalid cframe glyph");
+    Ok(body)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,9 +323,9 @@ pub const CSV_HEADER: &str = "frame,columns,row,column,char_code,red,green,blue,
 
 pub fn write_csv_frame<W: Write>(writer: &mut W, columns: u32, index: u32, rows: u32, frame: &StoredFrame) -> Result<()> {
     frame.validate(columns, rows, frame.cframe.is_some())?;
-    let glyphs = frame.text.bytes().filter(|&c| c != b'\n').collect::<Vec<_>>();
-    let base = 8 + glyphs.len() * 4;
-    for (cell, glyph) in glyphs.iter().enumerate() {
+    let glyphs = frame.text.bytes().filter(|&c| c != b'\n');
+    let base = 8 + columns as usize * rows as usize * 4;
+    for (cell, glyph) in glyphs.enumerate() {
         write!(writer, "{index},{columns},{},{},{glyph}", cell / columns as usize, cell % columns as usize)?;
         if let Some(data) = &frame.cframe {
             let start = 8 + cell * 4;
@@ -345,8 +359,12 @@ pub fn read_csv(manifest: MultiSizeManifest, csv: &str) -> Result<MultiSizeJson>
             let mut has_bg = None;
             for cell in 0..rows as usize * variant.columns as usize {
                 let line = lines.next().context("truncated cell CSV")?;
-                let fields = line.split(',').collect::<Vec<_>>();
-                ensure!(fields.len() == 11, "invalid CSV field count");
+                let mut parts = line.split(',');
+                let mut fields = [""; 11];
+                for field in &mut fields {
+                    *field = parts.next().context("invalid CSV field count")?;
+                }
+                ensure!(parts.next().is_none(), "invalid CSV field count");
                 let number = |i: usize| fields[i].parse::<u32>().context("invalid CSV number");
                 ensure!(number(0)? == index && number(1)? == variant.columns && number(2)? as usize == cell / variant.columns as usize && number(3)? as usize == cell % variant.columns as usize, "CSV cells are missing, repeated or out of order");
                 let glyph = u8::try_from(number(4)?)?;

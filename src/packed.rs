@@ -54,12 +54,15 @@ fn collect_cframe_paths(source_dir: &Path) -> Result<Vec<PathBuf>> {
 ///   - complete `.cframe` bytes
 pub fn pack_full_cframes_from_dir(source_dir: &Path) -> Result<Vec<u8>> {
     let paths = collect_cframe_paths(source_dir)?;
-    let mut frames = Vec::with_capacity(paths.len());
+    let mut out = pack_header(paths.len(), 0)?;
     for path in paths {
         let data = fs::read(&path).with_context(|| format!("reading cframe {}", path.display()))?;
-        frames.push(data);
+        let len = u32::try_from(data.len()).context("A .cframe file is too large to pack")?;
+        out.try_reserve(data.len().checked_add(4).context("Packed cframe payload is too large")?)?;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&data);
     }
-    pack_full_cframes(frames.iter().map(Vec::as_slice))
+    Ok(out)
 }
 
 /// Pack complete `.cframe` byte slices into one full-fidelity blob.
@@ -71,23 +74,28 @@ where
     if frames.is_empty() {
         return Err(anyhow!("No .cframe files provided"));
     }
-    let frame_count = u32::try_from(frames.len()).map_err(|_| anyhow!("Too many frames to pack"))?;
 
     let payload_len = frames.iter().try_fold(0usize, |acc, frame| {
         let frame_len = u32::try_from(frame.len()).map_err(|_| anyhow!("A .cframe file is too large to pack"))?;
         acc.checked_add(4).and_then(|value| value.checked_add(frame_len as usize)).ok_or_else(|| anyhow!("Packed cframe payload is too large"))
     })?;
 
-    let mut out = Vec::new();
-    out.try_reserve_exact(FULL_CFRAME_PACK_HEADER_SIZE.checked_add(payload_len).context("Packed cframe payload is too large")?)?;
-    out.extend_from_slice(FULL_CFRAME_PACK_MAGIC);
-    out.extend_from_slice(&FULL_CFRAME_PACK_VERSION.to_le_bytes());
-    out.extend_from_slice(&frame_count.to_le_bytes());
+    let mut out = pack_header(frames.len(), payload_len)?;
     for frame in frames {
         let frame_len = u32::try_from(frame.len()).map_err(|_| anyhow!("A .cframe file is too large to pack"))?;
         out.extend_from_slice(&frame_len.to_le_bytes());
         out.extend_from_slice(frame);
     }
+    Ok(out)
+}
+
+fn pack_header(count: usize, payload_len: usize) -> Result<Vec<u8>> {
+    let frame_count = u32::try_from(count).map_err(|_| anyhow!("Too many frames to pack"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(FULL_CFRAME_PACK_HEADER_SIZE.checked_add(payload_len).context("Packed cframe payload is too large")?)?;
+    out.extend_from_slice(FULL_CFRAME_PACK_MAGIC);
+    out.extend_from_slice(&FULL_CFRAME_PACK_VERSION.to_le_bytes());
+    out.extend_from_slice(&frame_count.to_le_bytes());
     Ok(out)
 }
 
