@@ -883,41 +883,12 @@ impl AsciiConverter {
     ///     }),
     /// ).unwrap();
     /// ```
+    ///
+    /// Intermediate conversion callbacks can run concurrently and arrive out of order.
+    /// The final count is delivered after all conversion workers finish.
     pub fn convert_video_with_progress<F: Fn(usize, usize) + Send + Sync>(&self, input: &Path, output_dir: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, keep_images: bool, progress_callback: Option<F>) -> Result<ConversionResult> {
-        conv_opts.validate_output_ramp()?;
-        fs::create_dir_all(output_dir).context("creating output directory")?;
-
-
-        let workspace = tempfile::tempdir_in(output_dir).context("creating video workspace")?;
-        let frames = workspace.path();
-        let ascii_chars = conv_opts.ascii_chars.as_bytes();
-        video::extract_video_frames(input, frames, video_opts.columns, video_opts.fps, video_opts.start.as_deref(), video_opts.end.as_deref(), video_opts.preprocess_filter.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
-
-        // Extract audio if requested
-        if video_opts.extract_audio {
-            video::extract_audio(input, frames, video_opts.start.as_deref(), video_opts.end.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
-        }
-
-        // Convert frames to ASCII with progress callback
-        let total_frames = if conv_opts.cell_color_mode == CellColorMode::FitForegroundBackgroundOptimized {convert::convert_directory_parallel_optimized_with_progress(frames, frames, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), video_opts.columns, keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.bg_fit_quality, progress_callback, self.cancel_token.as_ref())?} else {convert::convert_directory_parallel_with_progress(frames, frames, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.cell_color_mode, conv_opts.bg_fit_quality, progress_callback, self.cancel_token.as_ref())?};
-
-        // Build result with conversion details
-        let output_mode_str = match conv_opts.output_mode {
-            OutputMode::TextOnly => "text-only",
-            OutputMode::ColorOnly => "color-only",
-            OutputMode::TextAndColor => "text+color",
-        };
-
-        let mut result = ConversionResult {frame_count: total_frames, columns: video_opts.columns, font_ratio: conv_opts.font_ratio, luminance: conv_opts.luminance, fps: Some(video_opts.fps), output_mode: output_mode_str.to_string(), audio_extracted: video_opts.extract_audio, output_dir: frames.to_path_buf(), background_color: "black".to_string(), color: "white".to_string(), fit_cell_backgrounds: conv_opts.cell_color_mode.fits_cell_backgrounds(), cell_background_mode: conv_opts.cell_color_mode.as_str().to_string(), bg_fit_quality: conv_opts.bg_fit_quality.as_str().to_string(), bg_luminance: conv_opts.resolve_bg_threshold(), ascii_chars: conv_opts.ascii_chars.clone()};
-
-        // Write the details.toml file
-        result.write_details_file()?;
-        if self.cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
-            return Err(Cancelled.into());
-        }
-        publication::publish(frames, output_dir, Vec::new())?;
-        result.output_dir = output_dir.to_path_buf();
-        Ok(result)
+        let reporter = convert::Reporter::Basic(progress_callback.as_ref().map(|callback| callback as &(dyn Fn(usize, usize) + Sync)));
+        self.convert_video_frames(input, output_dir, video_opts, conv_opts, keep_images, reporter)
     }
 
     /// Convert a video to ASCII animation frames with detailed progress reporting
@@ -972,25 +943,32 @@ impl AsciiConverter {
     ///     },
     /// ).unwrap();
     /// ```
+    ///
+    /// Intermediate conversion callbacks can run concurrently and arrive out of order.
+    /// The final count is delivered after all conversion workers finish.
     pub fn convert_video_with_detailed_progress<F: Fn(Progress) + Send + Sync>(&self, input: &Path, output_dir: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, keep_images: bool, progress_callback: F) -> Result<ConversionResult> {
+        self.convert_video_frames(input, output_dir, video_opts, conv_opts, keep_images, convert::Reporter::Detailed(&progress_callback))
+    }
+
+    fn convert_video_frames(&self, input: &Path, output_dir: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, keep_images: bool, reporter: convert::Reporter<'_>) -> Result<ConversionResult> {
         conv_opts.validate_output_ramp()?;
         fs::create_dir_all(output_dir).context("creating output directory")?;
 
         // Phase 1: Extract frames from video with progress reporting
         let workspace = tempfile::tempdir_in(output_dir).context("creating video workspace")?;
         let frames = workspace.path();
-        let ascii_chars = conv_opts.ascii_chars.as_bytes();
-        video::extract_video_frames_with_progress(input, frames, video_opts, &self.ffmpeg_config, &progress_callback, self.cancel_token.as_ref())?;
-
-        // Phase 2: Extract audio if requested
+        let cancel = self.cancel_token.as_ref();
+        match &reporter {
+            convert::Reporter::Detailed(callback) => video::extract_video_frames_with_progress(input, frames, video_opts, &self.ffmpeg_config, callback, cancel)?,
+            convert::Reporter::Basic(_) => video::extract_frames_at_width(input, frames, Some(video_opts.columns), video_opts, &self.ffmpeg_config, cancel)?,
+        }
         if video_opts.extract_audio {
-            progress_callback(Progress::extracting_audio());
-            video::extract_audio(input, frames, video_opts.start.as_deref(), video_opts.end.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
+            reporter.phase(Progress::extracting_audio());
+            video::extract_audio(input, frames, video_opts.start.as_deref(), video_opts.end.as_deref(), &self.ffmpeg_config, cancel)?;
         }
 
-        // Phase 3: Convert frames to ASCII with progress
-        let total_frames = if conv_opts.cell_color_mode == CellColorMode::FitForegroundBackgroundOptimized {convert::convert_directory_parallel_optimized_with_detailed_progress(frames, frames, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), video_opts.columns, keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.bg_fit_quality, &progress_callback, self.cancel_token.as_ref())?} else {convert::convert_directory_parallel_with_detailed_progress(frames, frames, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.cell_color_mode, conv_opts.bg_fit_quality, &progress_callback, self.cancel_token.as_ref())?};
-
+        // Extraction has already applied the requested width.
+        let total_frames = convert::run_directory(frames, frames, conv_opts, None, keep_images, &reporter, cancel)?;
 
         // Build result with conversion details
         let output_mode_str = match conv_opts.output_mode {
@@ -1008,7 +986,7 @@ impl AsciiConverter {
         }
         publication::publish(frames, output_dir, Vec::new())?;
         result.output_dir = output_dir.to_path_buf();
-        progress_callback(Progress::complete(total_frames));
+        reporter.phase(Progress::complete(total_frames));
         Ok(result)
     }
 
@@ -1023,10 +1001,7 @@ impl AsciiConverter {
     ///
     /// Returns the number of frames converted.
     pub fn convert_directory(&self, input_dir: &Path, output_dir: &Path, options: &ConversionOptions, keep_images: bool) -> Result<usize> {
-        options.validate_output_ramp()?;
-        fs::create_dir_all(output_dir)?;
-        let ascii_chars = options.ascii_chars.as_bytes();
-        convert::convert_directory_parallel_with_progress_at_columns(input_dir, output_dir, options.font_ratio, options.luminance, options.resolve_bg_threshold(), options.columns, keep_images, ascii_chars, &options.output_mode, options.cell_color_mode, options.bg_fit_quality, None::<fn(usize, usize)>, self.cancel_token.as_ref())
+        convert::run_directory(input_dir, output_dir, options, options.columns, keep_images, &convert::Reporter::Basic(None), self.cancel_token.as_ref())
     }
 
     /// Convert a directory of images to ASCII frames with detailed progress reporting
@@ -1059,11 +1034,11 @@ impl AsciiConverter {
     ///     },
     /// ).unwrap();
     /// ```
+    ///
+    /// Intermediate conversion callbacks can run concurrently and arrive out of order.
+    /// The final count is delivered after all conversion workers finish.
     pub fn convert_directory_with_progress<F: Fn(Progress) + Send + Sync>(&self, input_dir: &Path, output_dir: &Path, options: &ConversionOptions, keep_images: bool, progress_callback: F) -> Result<usize> {
-        options.validate_output_ramp()?;
-        fs::create_dir_all(output_dir)?;
-        let ascii_chars = options.ascii_chars.as_bytes();
-        convert::convert_directory_parallel_with_detailed_progress_at_columns(input_dir, output_dir, options.font_ratio, options.luminance, options.resolve_bg_threshold(), options.columns, keep_images, ascii_chars, &options.output_mode, options.cell_color_mode, options.bg_fit_quality, &progress_callback, self.cancel_token.as_ref())
+        convert::run_directory(input_dir, output_dir, options, options.columns, keep_images, &convert::Reporter::Detailed(&progress_callback), self.cancel_token.as_ref())
     }
 
     /// Get a preset by name
