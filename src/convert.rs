@@ -30,16 +30,24 @@ pub(crate) enum BackgroundAnalysisContext {
     Metal(crate::background_fit_metal::MetalBackgroundContext),
 }
 
+pub(crate) fn resize_for_fit(image: &image::RgbImage, width: u32, height: u32) -> std::borrow::Cow<'_, image::RgbImage> {
+    if image.dimensions() == (width, height) {
+        std::borrow::Cow::Borrowed(image)
+    } else {
+        std::borrow::Cow::Owned(image::imageops::resize(image, width, height, image::imageops::FilterType::Triangle))
+    }
+}
+
 pub(crate) fn decoded_image_to_frame(image: &image::RgbImage, options: &crate::ConversionOptions, columns: u32, analysis: Option<&BackgroundAnalysisContext>) -> Result<AsciiFrameData> {
     match analysis {
         None => {
             let (ascii_text, width_chars, height_chars, rgb_colors) = crate::frame::rgb_image_to_ascii_with_colors(std::borrow::Cow::Borrowed(image), options.font_ratio, options.luminance, Some(columns), options.ascii_chars.as_bytes())?;
             Ok(AsciiFrameData {ascii_text, width_chars, height_chars, rgb_colors, bg_rgb_colors: Vec::new()})
         }
-        Some(BackgroundAnalysisContext::Legacy(context)) => render::fit_rgb_to_ascii_with_context(image.clone(), options.font_ratio, options.luminance, options.resolve_bg_threshold(), Some(columns), context),
-        Some(BackgroundAnalysisContext::Optimized(context)) => background_fit_optimized::fit_rgb_to_ascii_with_context(image.clone(), options.font_ratio, options.luminance, options.resolve_bg_threshold(), Some(columns), context),
+        Some(BackgroundAnalysisContext::Legacy(context)) => render::fit_rgb_to_ascii_with_context(image, options.font_ratio, options.luminance, options.resolve_bg_threshold(), Some(columns), context),
+        Some(BackgroundAnalysisContext::Optimized(context)) => background_fit_optimized::fit_rgb_to_ascii_with_context(image, options.font_ratio, options.luminance, options.resolve_bg_threshold(), Some(columns), context),
         #[cfg(all(feature = "metal", target_os = "macos"))]
-        Some(BackgroundAnalysisContext::Metal(context)) => crate::background_fit_metal::fit_rgb_to_ascii_with_context(image.clone(), options.font_ratio, options.luminance, options.resolve_bg_threshold(), Some(columns), context),
+        Some(BackgroundAnalysisContext::Metal(context)) => crate::background_fit_metal::fit_rgb_to_ascii_with_context(image, options.font_ratio, options.luminance, options.resolve_bg_threshold(), Some(columns), context),
     }
 }
 
@@ -85,7 +93,7 @@ pub(crate) fn image_to_ascii_frame_data_with_analysis(img_path: &Path, font_rati
             {
                 if let Some(BackgroundAnalysisContext::Metal(context)) = background_analysis {
                     let image = image::open(img_path).with_context(|| format!("opening {}", img_path.display()))?.into_rgb8();
-                    return crate::background_fit_metal::fit_rgb_to_ascii_with_context(image, font_ratio, threshold, bg_threshold, columns, context);
+                    return crate::background_fit_metal::fit_rgb_to_ascii_with_context(&image, font_ratio, threshold, bg_threshold, columns, context);
                 }
             }
             if background_analysis.is_some() {
