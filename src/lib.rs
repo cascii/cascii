@@ -478,7 +478,7 @@ pub enum CellColorMode {
     ForegroundOnly,
     /// Experimental option C: fit both foreground and background colors per cell.
     FitForegroundBackground,
-    /// Optimized foreground/background fitter with a small atlas and candidate shortlist.
+    /// Row-parallel foreground/background fitter that evaluates the selected glyph ramp.
     FitForegroundBackgroundOptimized,
     /// Experimental macOS Metal fitter. Uses single precision with CPU correction
     /// near numerical ties; tiny differences remain possible. Requires `metal`.
@@ -997,7 +997,7 @@ impl AsciiConverter {
     /// * `input_dir` - Directory containing PNG images
     /// * `output_dir` - Directory to write ASCII files
     /// * `options` - Conversion options
-    /// * `keep_images` - Whether to keep original images
+    /// * `keep_images` - Set to true to preserve in-place inputs. Separate input directories are always preserved.
     ///
     /// Returns the number of frames converted.
     pub fn convert_directory(&self, input_dir: &Path, output_dir: &Path, options: &ConversionOptions, keep_images: bool) -> Result<usize> {
@@ -1011,7 +1011,7 @@ impl AsciiConverter {
     /// * `input_dir` - Directory containing PNG images
     /// * `output_dir` - Directory to write ASCII files
     /// * `options` - Conversion options
-    /// * `keep_images` - Whether to keep original images
+    /// * `keep_images` - Set to true to preserve in-place inputs. Separate input directories are always preserved.
     /// * `progress_callback` - Callback called with detailed Progress information
     ///
     /// # Example

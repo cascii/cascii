@@ -114,7 +114,13 @@ Foreground fields are empty for text-only assets. Background fields are either
 all empty for a whole frame or populated for every cell. `read_csv` reconstructs
 the JSON model and rejects missing, repeated, out-of-order or malformed cells.
 
-## Binary format: CSMV version 1
+## Binary format: CSMV versions 1 and 2
+
+The header version must equal the manifest's `schema_version`. Version 1
+omits `column_map`. Version 2 requires one entry per frame in `column_map`,
+each naming an available variant by its column count. Both versions use
+the same index layout and store all variants. The map selects which width
+to display at each frame.
 
 All integers are little-endian. Existing .cframe, CFPK and legacy packed formats
 remain unchanged. CSMV has its own magic and must not be passed to those decoders.
@@ -122,7 +128,7 @@ remain unchanged. CSMV has its own magic and must not be passed to those decoder
 | Header offset | Type | Meaning |
 |---|---|---|
 | 0 | 4 bytes | ASCII CSMV |
-| 4 | u32 | Version, 1 |
+| 4 | u32 | Version, 1 or 2 |
 | 8 | u32 | UTF-8 manifest byte length |
 | 12 | u32 | Index entry count |
 | 16 | bytes | Manifest JSON |
