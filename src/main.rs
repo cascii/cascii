@@ -453,25 +453,16 @@ fn main() -> Result<()> {
     if !args.to_video && !multi_size {
         fs::create_dir_all(&output_path).context("creating output dir")?;
 
+        if input_path.is_dir() && fs::canonicalize(input_path)? == fs::canonicalize(&output_path)? {
+            anyhow::bail!("input and output directories must be different");
+        }
         // Check if output directory already contains frames.
         let has_frames = WalkDir::new(&output_path).min_depth(1).max_depth(1).into_iter().filter_map(Result::ok).any(|e| e.file_name().to_str().is_some_and(|s| s.starts_with("frame_")));
 
-        if has_frames {
-            if is_interactive && !Confirm::new().with_prompt(format!("Output directory {} already contains frames. Overwrite?", output_path.display())).default(false).interact()? {
-                println!("Operation cancelled.");
-                return Ok(());
-            }
-
-            // Clean up existing frames
-            for entry in fs::read_dir(&output_path)? {
-                let entry = entry?;
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    if name.starts_with("frame_") && (name.ends_with(".png") || name.ends_with(".txt") || name.ends_with(".cframe") || name.ends_with(".colors")) {
-                        fs::remove_file(path)?;
-                    }
-                }
-            }
+        // Only replace files produced by this invocation.
+        if has_frames && is_interactive && !Confirm::new().with_prompt(format!("Output directory {} already contains frames. Overwrite?", output_path.display())).default(false).interact()? {
+            println!("Operation cancelled.");
+            return Ok(());
         }
     }
 
@@ -540,7 +531,9 @@ fn main() -> Result<()> {
                 None
             };
             let image_input = preprocessed_image.as_ref().map_or(input_path.as_path(), |f| f.path());
-            converter.convert_image(image_input, &output_path.join(format!("{}.txt", input_path.file_stem().unwrap().to_str().unwrap())), &conv_opts)?;
+            let mut name = input_path.file_stem().context("missing image name")?.to_owned();
+            name.push(".txt");
+            converter.convert_image(image_input, &output_path.join(name), &conv_opts)?;
         } else if args.to_video {
             let video_opts = VideoOptions {fps, start: args.start.clone(), end: args.end.clone(), columns, extract_audio: args.audio, preprocess_filter: preprocess_filter.clone()};
             let to_video_opts = ToVideoOptions {output_path: video_output_path.clone(), font_size: args.video_font_size, crf: args.crf, mux_audio: args.audio, use_colors: None, text_stroke_width: 0.0};
@@ -702,11 +695,7 @@ fn main() -> Result<()> {
             return Ok(());
         } else {
             println!("Converting directory of images...");
-            converter.convert_directory(input_path, &output_path, &conv_opts, args.keep_images)?;
-
-            // For directory conversion, create details.toml manually since it doesn't go through video conversion
-            let frame_ext = if output_mode == OutputMode::ColorOnly {"cframe"} else {"txt"};
-            let frame_count = WalkDir::new(&output_path).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()).filter(|e| e.path().extension().is_some_and(|ext| ext == frame_ext)).count();
+            let frame_count = converter.convert_directory(input_path, &output_path, &conv_opts, args.keep_images)?;
 
             let mode_str = match output_mode {
                 OutputMode::TextOnly => "text-only",

@@ -121,6 +121,8 @@ pub mod preprocessing;
 pub mod render;
 #[cfg(feature = "cli")]
 pub mod video;
+#[cfg(feature = "cli")]
+mod publication;
 
 pub use frame::{image_bytes_to_frame, image_bytes_to_frames, image_to_frame, ImageFrame};
 
@@ -840,17 +842,19 @@ impl AsciiConverter {
     pub fn convert_video_with_progress<F: Fn(usize, usize) + Send + Sync>(&self, input: &Path, output_dir: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, keep_images: bool, progress_callback: Option<F>) -> Result<ConversionResult> {
         fs::create_dir_all(output_dir).context("creating output directory")?;
 
-        // Extract frames with ffmpeg
+
+        let workspace = tempfile::tempdir_in(output_dir).context("creating video workspace")?;
+        let frames = workspace.path();
         let ascii_chars = conv_opts.ascii_chars.as_bytes();
-        video::extract_video_frames(input, output_dir, video_opts.columns, video_opts.fps, video_opts.start.as_deref(), video_opts.end.as_deref(), video_opts.preprocess_filter.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
+        video::extract_video_frames(input, frames, video_opts.columns, video_opts.fps, video_opts.start.as_deref(), video_opts.end.as_deref(), video_opts.preprocess_filter.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
 
         // Extract audio if requested
         if video_opts.extract_audio {
-            video::extract_audio(input, output_dir, video_opts.start.as_deref(), video_opts.end.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
+            video::extract_audio(input, frames, video_opts.start.as_deref(), video_opts.end.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
         }
 
         // Convert frames to ASCII with progress callback
-        let total_frames = if conv_opts.cell_color_mode == CellColorMode::FitForegroundBackgroundOptimized {convert::convert_directory_parallel_optimized_with_progress(output_dir, output_dir, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), conv_opts.columns.unwrap_or(video_opts.columns), keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.bg_fit_quality, progress_callback, self.cancel_token.as_ref())?} else {convert::convert_directory_parallel_with_progress(output_dir, output_dir, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.cell_color_mode, conv_opts.bg_fit_quality, progress_callback, self.cancel_token.as_ref())?};
+        let total_frames = if conv_opts.cell_color_mode == CellColorMode::FitForegroundBackgroundOptimized {convert::convert_directory_parallel_optimized_with_progress(frames, frames, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), video_opts.columns, keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.bg_fit_quality, progress_callback, self.cancel_token.as_ref())?} else {convert::convert_directory_parallel_with_progress(frames, frames, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.cell_color_mode, conv_opts.bg_fit_quality, progress_callback, self.cancel_token.as_ref())?};
 
         // Build result with conversion details
         let output_mode_str = match conv_opts.output_mode {
@@ -859,11 +863,15 @@ impl AsciiConverter {
             OutputMode::TextAndColor => "text+color",
         };
 
-        let result = ConversionResult {frame_count: total_frames, columns: conv_opts.columns.unwrap_or(video_opts.columns), font_ratio: conv_opts.font_ratio, luminance: conv_opts.luminance, fps: Some(video_opts.fps), output_mode: output_mode_str.to_string(), audio_extracted: video_opts.extract_audio, output_dir: output_dir.to_path_buf(), background_color: "black".to_string(), color: "white".to_string(), fit_cell_backgrounds: conv_opts.cell_color_mode.fits_cell_backgrounds(), cell_background_mode: conv_opts.cell_color_mode.as_str().to_string(), bg_fit_quality: conv_opts.bg_fit_quality.as_str().to_string(), bg_luminance: conv_opts.resolve_bg_threshold(), ascii_chars: conv_opts.ascii_chars.clone()};
+        let mut result = ConversionResult {frame_count: total_frames, columns: video_opts.columns, font_ratio: conv_opts.font_ratio, luminance: conv_opts.luminance, fps: Some(video_opts.fps), output_mode: output_mode_str.to_string(), audio_extracted: video_opts.extract_audio, output_dir: frames.to_path_buf(), background_color: "black".to_string(), color: "white".to_string(), fit_cell_backgrounds: conv_opts.cell_color_mode.fits_cell_backgrounds(), cell_background_mode: conv_opts.cell_color_mode.as_str().to_string(), bg_fit_quality: conv_opts.bg_fit_quality.as_str().to_string(), bg_luminance: conv_opts.resolve_bg_threshold(), ascii_chars: conv_opts.ascii_chars.clone()};
 
         // Write the details.toml file
         result.write_details_file()?;
-
+        if self.cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(Cancelled.into());
+        }
+        publication::publish(frames, output_dir, Vec::new())?;
+        result.output_dir = output_dir.to_path_buf();
         Ok(result)
     }
 
@@ -923,20 +931,20 @@ impl AsciiConverter {
         fs::create_dir_all(output_dir).context("creating output directory")?;
 
         // Phase 1: Extract frames from video with progress reporting
+        let workspace = tempfile::tempdir_in(output_dir).context("creating video workspace")?;
+        let frames = workspace.path();
         let ascii_chars = conv_opts.ascii_chars.as_bytes();
-        video::extract_video_frames_with_progress(input, output_dir, video_opts, &self.ffmpeg_config, &progress_callback, self.cancel_token.as_ref())?;
+        video::extract_video_frames_with_progress(input, frames, video_opts, &self.ffmpeg_config, &progress_callback, self.cancel_token.as_ref())?;
 
         // Phase 2: Extract audio if requested
         if video_opts.extract_audio {
             progress_callback(Progress::extracting_audio());
-            video::extract_audio(input, output_dir, video_opts.start.as_deref(), video_opts.end.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
+            video::extract_audio(input, frames, video_opts.start.as_deref(), video_opts.end.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
         }
 
         // Phase 3: Convert frames to ASCII with progress
-        let total_frames = if conv_opts.cell_color_mode == CellColorMode::FitForegroundBackgroundOptimized {convert::convert_directory_parallel_optimized_with_detailed_progress(output_dir, output_dir, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), conv_opts.columns.unwrap_or(video_opts.columns), keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.bg_fit_quality, &progress_callback, self.cancel_token.as_ref())?} else {convert::convert_directory_parallel_with_detailed_progress(output_dir, output_dir, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.cell_color_mode, conv_opts.bg_fit_quality, &progress_callback, self.cancel_token.as_ref())?};
+        let total_frames = if conv_opts.cell_color_mode == CellColorMode::FitForegroundBackgroundOptimized {convert::convert_directory_parallel_optimized_with_detailed_progress(frames, frames, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), video_opts.columns, keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.bg_fit_quality, &progress_callback, self.cancel_token.as_ref())?} else {convert::convert_directory_parallel_with_detailed_progress(frames, frames, conv_opts.font_ratio, conv_opts.luminance, conv_opts.resolve_bg_threshold(), keep_images, ascii_chars, &conv_opts.output_mode, conv_opts.cell_color_mode, conv_opts.bg_fit_quality, &progress_callback, self.cancel_token.as_ref())?};
 
-        // Phase 4: Complete
-        progress_callback(Progress::complete(total_frames));
 
         // Build result with conversion details
         let output_mode_str = match conv_opts.output_mode {
@@ -945,11 +953,16 @@ impl AsciiConverter {
             OutputMode::TextAndColor => "text+color",
         };
 
-        let result = ConversionResult {frame_count: total_frames, columns: conv_opts.columns.unwrap_or(video_opts.columns), font_ratio: conv_opts.font_ratio, luminance: conv_opts.luminance, fps: Some(video_opts.fps), output_mode: output_mode_str.to_string(), audio_extracted: video_opts.extract_audio, output_dir: output_dir.to_path_buf(), background_color: "black".to_string(), color: "white".to_string(), fit_cell_backgrounds: conv_opts.cell_color_mode.fits_cell_backgrounds(), cell_background_mode: conv_opts.cell_color_mode.as_str().to_string(), bg_fit_quality: conv_opts.bg_fit_quality.as_str().to_string(), bg_luminance: conv_opts.resolve_bg_threshold(), ascii_chars: conv_opts.ascii_chars.clone()};
+        let mut result = ConversionResult {frame_count: total_frames, columns: video_opts.columns, font_ratio: conv_opts.font_ratio, luminance: conv_opts.luminance, fps: Some(video_opts.fps), output_mode: output_mode_str.to_string(), audio_extracted: video_opts.extract_audio, output_dir: frames.to_path_buf(), background_color: "black".to_string(), color: "white".to_string(), fit_cell_backgrounds: conv_opts.cell_color_mode.fits_cell_backgrounds(), cell_background_mode: conv_opts.cell_color_mode.as_str().to_string(), bg_fit_quality: conv_opts.bg_fit_quality.as_str().to_string(), bg_luminance: conv_opts.resolve_bg_threshold(), ascii_chars: conv_opts.ascii_chars.clone()};
 
         // Write the details.toml file
         result.write_details_file()?;
-
+        if self.cancel_token.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(Cancelled.into());
+        }
+        publication::publish(frames, output_dir, Vec::new())?;
+        result.output_dir = output_dir.to_path_buf();
+        progress_callback(Progress::complete(total_frames));
         Ok(result)
     }
 
@@ -1022,17 +1035,8 @@ impl AsciiConverter {
     /// renders the ASCII characters to pixel buffers, and pipes them to
     /// ffmpeg to produce an output MP4 video.
     pub fn convert_video_to_video<F: Fn(Progress) + Send + Sync>(&self, input: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, to_video_opts: &ToVideoOptions, progress_callback: F) -> Result<ConversionResult> {
-        // Create temp directory for intermediate PNG frames
-        let temp_dir = std::env::temp_dir().join(format!("cascii_tovideo_{}", std::process::id()));
-        fs::create_dir_all(&temp_dir).context("creating temp directory")?;
-
-        // Ensure cleanup on exit (both success and error paths)
-        let result = self.convert_video_to_video_inner(input, video_opts, conv_opts, to_video_opts, &temp_dir, &progress_callback);
-
-        // Clean up temp directory
-        let _ = fs::remove_dir_all(&temp_dir);
-
-        result
+        let temp = tempfile::tempdir().context("creating movie workspace")?;
+        self.convert_video_to_video_inner(input, video_opts, conv_opts, to_video_opts, temp.path(), &progress_callback)
     }
 
     fn convert_video_to_video_inner<F: Fn(Progress) + Send + Sync>(&self, input: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, to_video_opts: &ToVideoOptions, temp_dir: &Path, progress_callback: &F) -> Result<ConversionResult> {

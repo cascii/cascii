@@ -6,10 +6,6 @@ use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MultiSizeFormat { Directory, Json, Binary, Csv }
 
@@ -28,11 +24,6 @@ impl MultiSizeOptions {
     pub fn new(sizes: ColumnSizes) -> Self {
         Self {sizes, conversion: ConversionOptions::default(), video: VideoOptions::default(), formats: vec![MultiSizeFormat::Directory, MultiSizeFormat::Binary], keep_images: false}
     }
-}
-
-struct StagingDirectory(PathBuf);
-impl Drop for StagingDirectory {
-    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
 }
 
 fn image_paths(directory: &Path) -> Result<Vec<PathBuf>> {
@@ -62,9 +53,8 @@ impl AsciiConverter {
         let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
         let name = output.file_name().context("output must name a directory")?.to_string_lossy();
-        let staging = StagingDirectory(parent.join(format!(".{name}.partial-{}-{}", std::process::id(), NEXT_STAGING.fetch_add(1, Ordering::Relaxed))));
-        fs::create_dir(&staging.0).context("creating staging directory")?;
-        let source_cache = staging.0.join("images");
+        let staging = tempfile::Builder::new().prefix(&format!(".{name}.partial-")).tempdir_in(parent).context("creating staging directory")?;
+        let source_cache = staging.path().join("images");
         let paths = if is_directory {
             image_paths(input)?
         } else if is_image {
@@ -88,7 +78,7 @@ impl AsciiConverter {
             }.to_string()).collect(),
             variants: options.sizes.values().iter().map(|&columns| SizeVariant {columns, rows: Vec::with_capacity(paths.len())}).collect(),
         };
-        for variant in &manifest.variants { fs::create_dir_all(staging.0.join(format!("variants/{}", variant.columns)))?; }
+        for variant in &manifest.variants { fs::create_dir_all(staging.path().join(format!("variants/{}", variant.columns)))?; }
         let total = paths.len().checked_mul(manifest.variants.len()).context("work count overflow")?;
         progress(0, total);
         for (index, path) in paths.iter().enumerate() {
@@ -109,7 +99,7 @@ impl AsciiConverter {
                 let cell_limit = if analysis_mode.fits_cell_backgrounds() {262_144} else {MAX_FRAME_CELLS};
                 ensure!(cells <= cell_limit && rows <= u32::MAX as u64, "requested grid is too large");
                 let frame = decoded_image_to_frame(&decoded, &options.conversion, variant.columns, analysis.as_ref())?;
-                let prefix = staging.0.join(format!("variants/{}/frame_{index:06}", variant.columns));
+                let prefix = staging.path().join(format!("variants/{}/frame_{index:06}", variant.columns));
                 if text {fs::write(prefix.with_extension("txt"), &frame.ascii_text)?;}
                 if color {
                     fs::write(prefix.with_extension("cframe"), crate::frame::encode_cframe(frame.width_chars, frame.height_chars, &frame.ascii_text, &frame.rgb_colors, (!frame.bg_rgb_colors.is_empty()).then_some(frame.bg_rgb_colors.as_slice())))?;
@@ -121,7 +111,7 @@ impl AsciiConverter {
         }
         self.check_multi_size_cancel()?;
         if !is_directory && !is_image && options.video.extract_audio {
-            crate::video::extract_audio(input, &staging.0, options.video.start.as_deref(), options.video.end.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
+            crate::video::extract_audio(input, staging.path(), options.video.start.as_deref(), options.video.end.as_deref(), &self.ffmpeg_config, self.cancel_token.as_ref())?;
             manifest.audio = Some("audio.mp3".to_string());
         }
         manifest.validate()?;
@@ -129,22 +119,22 @@ impl AsciiConverter {
             let details = crate::ConversionResult {
                 frame_count: paths.len(), columns: variant.columns, font_ratio: options.conversion.font_ratio, luminance: options.conversion.luminance,
                 fps: Some(options.video.fps), output_mode: if text && color {"text+color"} else if color {"color-only"} else {"text-only"}.to_string(),
-                audio_extracted: false, output_dir: staging.0.join(format!("variants/{}", variant.columns)), background_color: "black".to_string(), color: "white".to_string(),
+                audio_extracted: false, output_dir: staging.path().join(format!("variants/{}", variant.columns)), background_color: "black".to_string(), color: "white".to_string(),
                 fit_cell_backgrounds: analysis_mode.fits_cell_backgrounds(), cell_background_mode: analysis_mode.as_str().to_string(),
                 bg_fit_quality: options.conversion.bg_fit_quality.as_str().to_string(), bg_luminance: options.conversion.resolve_bg_threshold(), ascii_chars: options.conversion.ascii_chars.clone(),
             };
             details.write_details_file()?;
         }
         if options.formats.contains(&MultiSizeFormat::Binary) {
-            let mut file = BufWriter::new(File::create(staging.0.join("frames.bin"))?);
+            let mut file = BufWriter::new(File::create(staging.path().join("frames.bin"))?);
             write_archive(&mut file, &manifest, |columns, index| {
                 self.check_multi_size_cancel()?;
-                read_staged_frame(&staging.0, &manifest, columns, index)
+                read_staged_frame(staging.path(), &manifest, columns, index)
             })?;
             file.flush()?;
         }
         if options.formats.contains(&MultiSizeFormat::Json) {
-            let mut file = BufWriter::new(File::create(staging.0.join("frames.json"))?);
+            let mut file = BufWriter::new(File::create(staging.path().join("frames.json"))?);
             write!(file, "{{\"manifest\":{},\"variants\":[", serde_json::to_string(&manifest)?)?;
             for (position, variant) in manifest.variants.iter().enumerate() {
                 if position > 0 {write!(file, ",")?;}
@@ -152,7 +142,7 @@ impl AsciiConverter {
                 for index in 0..frame_count {
                     self.check_multi_size_cancel()?;
                     if index > 0 {write!(file, ",")?;}
-                    serde_json::to_writer(&mut file, &read_staged_frame(&staging.0, &manifest, variant.columns, index)?)?;
+                    serde_json::to_writer(&mut file, &read_staged_frame(staging.path(), &manifest, variant.columns, index)?)?;
                 }
                 write!(file, "]}}")?;
             }
@@ -160,22 +150,23 @@ impl AsciiConverter {
             file.flush()?;
         }
         if options.formats.contains(&MultiSizeFormat::Csv) {
-            let mut file = BufWriter::new(File::create(staging.0.join("frames.csv"))?);
+            let mut file = BufWriter::new(File::create(staging.path().join("frames.csv"))?);
             writeln!(file, "{CSV_HEADER}")?;
             for index in 0..frame_count {
                 for variant in &manifest.variants {
                     self.check_multi_size_cancel()?;
-                    write_csv_frame(&mut file, variant.columns, index, variant.rows[index as usize], &read_staged_frame(&staging.0, &manifest, variant.columns, index)?)?;
+                    write_csv_frame(&mut file, variant.columns, index, variant.rows[index as usize], &read_staged_frame(staging.path(), &manifest, variant.columns, index)?)?;
                 }
             }
             file.flush()?;
         }
-        if !options.formats.contains(&MultiSizeFormat::Directory) { fs::remove_dir_all(staging.0.join("variants"))?; }
+        if !options.formats.contains(&MultiSizeFormat::Directory) { fs::remove_dir_all(staging.path().join("variants"))?; }
         if source_cache.exists() && !options.keep_images {fs::remove_dir_all(&source_cache)?;}
-        fs::write(staging.0.join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
+        fs::write(staging.path().join("manifest.json"), serde_json::to_vec_pretty(&manifest)?)?;
         self.check_multi_size_cancel()?;
         if output.exists() {fs::remove_dir(output).context("output changed while generating; refusing to overwrite it")?;}
-        fs::rename(&staging.0, output).context("publishing completed multi-size asset")?;
+        fs::rename(staging.path(), output).context("publishing completed multi-size asset")?;
+        let _ = staging.keep();
         Ok(manifest)
     }
 

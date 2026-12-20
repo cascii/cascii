@@ -450,6 +450,9 @@ fn load_frames(directory: &Path) -> Result<Vec<LoadedFrame>> {
             continue;
         };
 
+        if !extension.eq_ignore_ascii_case("txt") && !extension.eq_ignore_ascii_case("cframe") {
+            continue;
+        }
         let paths = paths_by_number.entry(number).or_default();
         match extension.to_ascii_lowercase().as_str() {
             "txt" => paths.text = Some(path),
@@ -527,39 +530,39 @@ pub fn run_find_loop(dir: &Path) -> Result<()> {
 }
 
 pub fn run_find_loop_with_options(dir: &Path, options: &LoopDetectionOptions) -> Result<()> {
-    let candidates = detect_frame_loops(dir, options)?;
-    if candidates.is_empty() {
-        println!("No loopable sequences detected.");
-        return Ok(());
-    }
-
-    println!("Found loops:");
-    for (index, candidate) in candidates.iter().enumerate() {
-        println!("{}: frames {} (period {}, {:.1}% confidence)", index + 1, candidate.occurrences.iter().map(usize::to_string).collect::<Vec<_>>().join(", "), candidate.period_frames, candidate.confidence * 100.0);
-    }
-
-    let frames = load_text_frames(dir)?;
-    if frames.is_empty() {
-        println!("Loop editing requires frame_*.txt files; detection completed without editing.");
-        return Ok(());
-    }
-
-    let frame_indices = frames.iter().enumerate().map(|(index, (number, _))| (*number, index)).collect::<HashMap<_, _>>();
-    let loops = candidates
-        .iter()
-        .filter_map(|candidate| {
-            let start = frame_indices.get(candidate.occurrences.first()?)?;
-            let end = frame_indices.get(candidate.occurrences.get(1)?)?;
-            Some((*start, *end))
-        })
-        .collect::<Vec<_>>();
-
-    if loops.is_empty() {
-        println!("Detected loops could not be mapped to editable text frames.");
-        return Ok(());
-    }
-
     loop {
+        let candidates = detect_frame_loops(dir, options)?;
+        if candidates.is_empty() {
+            println!("No loopable sequences detected.");
+            return Ok(());
+        }
+
+        println!("Found loops:");
+        for (index, candidate) in candidates.iter().enumerate() {
+            println!("{}: frames {} (period {}, {:.1}% confidence)", index + 1, candidate.occurrences.iter().map(usize::to_string).collect::<Vec<_>>().join(", "), candidate.period_frames, candidate.confidence * 100.0);
+        }
+
+        let frames = load_text_frames(dir)?;
+        if frames.is_empty() {
+            println!("Loop editing requires frame_*.txt files; detection completed without editing.");
+            return Ok(());
+        }
+
+        let frame_indices = frames.iter().enumerate().map(|(index, (number, _))| (*number, index)).collect::<HashMap<_, _>>();
+        let loops = candidates
+            .iter()
+            .filter_map(|candidate| {
+                let start = frame_indices.get(candidate.occurrences.first()?)?;
+                let end = frame_indices.get(candidate.occurrences.get(1)?)?;
+                Some((*start, *end))
+            })
+            .collect::<Vec<_>>();
+
+        if loops.is_empty() {
+            println!("Detected loops could not be mapped to editable text frames.");
+            return Ok(());
+        }
+
         let choices = vec!["Export loop", "Repeat loop", "Quit"];
         let selection = Select::new().with_prompt("Choose an action").default(0).items(&choices).interact()?;
         match selection {
@@ -609,7 +612,7 @@ fn export_loop(dir: &Path, frames: &[(usize, String)], start_idx: usize, end_idx
     let start_frame = frames[start_idx].0;
     let end_frame = frames[end_idx].0;
     let out = dir.with_file_name(format!("{}_loop_{}_{}", dir.file_name().and_then(|value| value.to_str()).unwrap_or("frames"), start_frame, end_frame));
-    fs::create_dir_all(&out)?;
+    fs::create_dir(&out).context("loop export needs a new directory")?;
     for (counter, frame) in frames.iter().take(end_idx + 1).skip(start_idx).enumerate() {
         let filename = out.join(format!("frame_{:04}.txt", counter + 1));
         fs::write(filename, &frame.1)?;
@@ -618,28 +621,27 @@ fn export_loop(dir: &Path, frames: &[(usize, String)], start_idx: usize, end_idx
 }
 
 fn repeat_loop(dir: &Path, frames: &[(usize, String)], start_idx: usize, end_idx: usize) -> Result<()> {
-    let mut new_sequence = Vec::with_capacity(frames.len() + (end_idx - start_idx + 1));
-    for (_, content) in frames.iter().take(end_idx + 1) {
-        new_sequence.push(content.clone());
-    }
-    for frame in frames.iter().take(end_idx + 1).skip(start_idx) {
-        new_sequence.push(frame.1.clone());
-    }
-    for (_, content) in frames.iter().skip(end_idx + 1) {
-        new_sequence.push(content.clone());
-    }
-
-    for entry in WalkDir::new(dir).min_depth(1).max_depth(1).into_iter().filter_map(Result::ok) {
-        let path = entry.path();
-        if path.is_file() && path.file_name().and_then(|value| value.to_str()).is_some_and(|name| name.starts_with("frame_") && name.ends_with(".txt")) {
-            let _ = fs::remove_file(path);
+    let staged = tempfile::tempdir_in(dir)?;
+    let mut originals = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if frame_number(&path).is_none() {
+            continue;
+        }
+        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default();
+        if extension.eq_ignore_ascii_case("cframe") || extension.eq_ignore_ascii_case("colors") {
+            anyhow::bail!("repeat requires text-only frames to avoid desynchronizing color data");
+        }
+        if extension == "txt" {
+            originals.push(path);
         }
     }
-    for (index, content) in new_sequence.iter().enumerate() {
-        let filename = dir.join(format!("frame_{:04}.txt", index + 1));
-        fs::write(filename, content)?;
+    anyhow::ensure!(originals.len() == frames.len(), "frame selection changed during editing");
+    let sequence = frames[..=end_idx].iter().chain(&frames[start_idx..]);
+    for (index, (_, content)) in sequence.enumerate() {
+        fs::write(staged.path().join(format!("frame_{:04}.txt", index + 1)), content)?;
     }
-    Ok(())
+    crate::publication::publish(staged.path(), dir, originals)
 }
 
 #[cfg(test)]
@@ -647,6 +649,20 @@ mod tests {
     use super::*;
     use crate::convert::write_cframe_binary;
     use tempfile::TempDir;
+
+    #[test]
+    fn repeat_keeps_notes_and_refuses_mixed_color_edits() -> Result<()> {
+        let dir = TempDir::new()?;
+        let root = dir.path();
+        write_text(root, 1, "A");
+        fs::write(root.join("frame_notes.txt"), "keep")?;
+        repeat_loop(root, &load_text_frames(root)?, 0, 0)?;
+        assert_eq!(fs::read_to_string(root.join("frame_notes.txt"))?, "keep");
+        fs::write(root.join("frame_0001.cframe"), "keep")?;
+        assert!(repeat_loop(root, &load_text_frames(root)?, 0, 0).is_err());
+        assert_eq!(load_text_frames(root)?.len(), 2);
+        Ok(())
+    }
 
     fn options(mode: LoopMatchMode, minimum_distance: usize, validation_window: usize, threshold: f32) -> LoopDetectionOptions {
         LoopDetectionOptions {mode, minimum_distance, validation_window, similarity_threshold: threshold, ascii_ramp: " .:-=+*#@".to_string()}

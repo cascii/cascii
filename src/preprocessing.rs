@@ -3,7 +3,6 @@ use rayon::prelude::*;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcCommand;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::video::parse_timestamp;
 use crate::FfmpegConfig;
@@ -242,9 +241,15 @@ pub fn preprocess_directory(source_dir: &Path, filter: &str, output_dir: &Path, 
         return Err(anyhow!("No image files found in {}", source_dir.display()));
     }
 
+    let mut targets = std::collections::HashSet::new();
+    for path in &images {
+        let output = output_dir.join(path.file_name().context("missing input name")?).with_extension("png");
+        if !targets.insert(output.clone()) {
+            return Err(anyhow!("multiple inputs map to {}", output.display()));
+        }
+    }
     images.par_iter().try_for_each(|img_path| {
-        let stem = img_path.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
-        let out_path = output_dir.join(format!("{}.png", stem));
+        let out_path = output_dir.join(img_path.file_name().context("missing input name")?).with_extension("png");
         preprocess_image_to_file(img_path, filter, &out_path, ffmpeg_config)
     })?;
 
@@ -252,16 +257,16 @@ pub fn preprocess_directory(source_dir: &Path, filter: &str, output_dir: &Path, 
 }
 
 pub fn preprocess_image_to_temp(input: &Path, filter: &str, ffmpeg_config: &FfmpegConfig) -> Result<TempFileGuard> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let out_path = std::env::temp_dir().join(format!("cascii_preprocessed_{}_{}.png", std::process::id(), stamp));
+    let temp = tempfile::Builder::new().suffix(".png").tempfile()?.into_temp_path();
+    let out_path: &Path = temp.as_ref();
 
-    let status = ProcCommand::new(ffmpeg_config.ffmpeg_cmd()).arg("-loglevel").arg("error").arg("-y").arg("-i").arg(input).arg("-vf").arg(filter).arg("-frames:v").arg("1").arg(&out_path).status().context("running ffmpeg preprocessing for image input")?;
+    let status = ProcCommand::new(ffmpeg_config.ffmpeg_cmd()).arg("-loglevel").arg("error").arg("-y").arg("-i").arg(input).arg("-vf").arg(filter).arg("-frames:v").arg("1").arg(out_path).status().context("running ffmpeg preprocessing for image input")?;
 
     if !status.success() {
         return Err(anyhow!("ffmpeg image preprocessing failed"));
     }
 
-    Ok(TempFileGuard::new(out_path))
+    Ok(TempFileGuard::new(temp.keep()?))
 }
 
 #[cfg(test)]
