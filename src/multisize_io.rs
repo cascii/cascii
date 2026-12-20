@@ -29,7 +29,7 @@ impl MultiSizeOptions {
 fn image_paths(directory: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = fs::read_dir(directory)?.map(|entry| entry.map(|entry| entry.path())).collect::<std::io::Result<Vec<_>>>()?;
     paths.retain(|path| path.is_file() && image::ImageFormat::from_path(path).is_ok_and(|format| matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg)));
-    paths.sort();
+    crate::sort_frames(&mut paths);
     ensure!(!paths.is_empty(), "no PNG or JPEG input frames found");
     Ok(paths)
 }
@@ -46,7 +46,7 @@ impl AsciiConverter {
         self.check_multi_size_cancel()?;
         let is_directory = input.is_dir();
         ensure!(is_directory || input.is_file(), "input does not exist");
-        let is_image = input.is_file() && image::ImageFormat::from_path(input).is_ok();
+        let is_image = input.is_file() && matches!(image::ImageFormat::from_path(input), Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg));
         if output.exists() {
             ensure!(output.is_dir() && fs::read_dir(output)?.next().is_none(), "multi-size output must be empty; existing data will not be overwritten");
         }
@@ -65,6 +65,7 @@ impl AsciiConverter {
             image_paths(&source_cache)?
         };
         let frame_count = u32::try_from(paths.len()).context("too many frames")?;
+        ensure!(frame_count <= crate::multisize::MAX_FRAMES, "too many frames");
         let text = !matches!(options.conversion.output_mode, OutputMode::ColorOnly);
         let color = !matches!(options.conversion.output_mode, OutputMode::TextOnly);
         let analysis_mode = if color {options.conversion.cell_color_mode} else {CellColorMode::ForegroundOnly};

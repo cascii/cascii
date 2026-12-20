@@ -116,7 +116,8 @@ fn ensure_output_parent(output: &Path) -> Result<()> {
 
 fn build_standalone_filter_complex(filter: &str, final_format: &str) -> Result<String> {
     let filter = normalize_filter(filter).ok_or_else(|| anyhow!("preprocess filter cannot be empty"))?;
-    Ok(format!("[0:v]{filter},format=rgba[fg];color=c=black:s=16x16,format=rgba[bg0];[bg0][fg]scale2ref[bg][fg1];[bg][fg1]overlay=shortest=1:format=auto,format={final_format}[v]"))
+    // Derive black from the filtered stream so overlay inherits its timestamps and dimensions.
+    Ok(format!("[0:v]{filter},format=rgba[fg];[fg]split[fg1][base];[base]lutrgb=r=0:g=0:b=0:a=255[bg];[bg][fg1]overlay=shortest=1:format=auto,format={final_format}[v]"))
 }
 
 fn apply_optional_time_range(command: &mut ProcCommand, start: Option<&str>, end: Option<&str>) {
@@ -300,7 +301,7 @@ mod tests {
     fn standalone_filter_complex_wraps_filter_on_black_background() -> Result<()> {
         let filter_complex = build_standalone_filter_complex("colorkey=0xFFFFFF:0.1:0.02", "rgb24")?;
         assert!(filter_complex.contains("colorkey=0xFFFFFF:0.1:0.02"));
-        assert!(filter_complex.contains("color=c=black:s=16x16"));
+        assert!(filter_complex.contains("lutrgb=r=0:g=0:b=0:a=255"));
         assert!(filter_complex.ends_with("format=rgb24[v]"));
         Ok(())
     }

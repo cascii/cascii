@@ -357,8 +357,9 @@ pub(crate) fn read_txt_to_frame_data(path: &Path) -> Result<AsciiFrameData> {
         return Err(anyhow!("empty frame file: {}", path.display()));
     }
 
-    let width = lines[0].len() as u32;
-    let height = lines.len() as u32;
+    anyhow::ensure!(!lines[0].is_empty() && lines.iter().all(|line| line.len() == lines[0].len()), "inconsistent row dimensions in {}", path.display());
+    let width = u32::try_from(lines[0].len())?;
+    let height = u32::try_from(lines.len())?;
 
     // Rebuild with consistent newlines
     let ascii_text = lines.join("\n") + "\n";
@@ -463,7 +464,7 @@ pub(crate) fn convert_directory_parallel_with_progress_at_columns<F: Fn(usize, u
 
     fs::create_dir_all(dst_dir)?;
     let mut pngs: Vec<PathBuf> = WalkDir::new(src_dir).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()).map(|e| e.into_path()).filter(|p| p.extension().map(|e| e == "png").unwrap_or(false)).collect();
-    pngs.sort();
+    crate::sort_frames(&mut pngs);
 
     let total = pngs.len();
     let completed = Arc::new(AtomicUsize::new(0));
@@ -532,7 +533,7 @@ pub(crate) fn convert_directory_parallel_with_detailed_progress_at_columns<F: Fn
 
     fs::create_dir_all(dst_dir)?;
     let mut pngs: Vec<PathBuf> = WalkDir::new(src_dir).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()).map(|e| e.into_path()).filter(|p| p.extension().map(|e| e == "png").unwrap_or(false)).collect();
-    pngs.sort();
+    crate::sort_frames(&mut pngs);
 
     let total = pngs.len();
     let completed = Arc::new(AtomicUsize::new(0));

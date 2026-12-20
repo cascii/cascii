@@ -45,7 +45,7 @@ pub fn crop_frames(source_dir: &Path, top: usize, bottom: usize, left: usize, ri
             }
         }
     }
-    txt_frames.sort();
+    crate::sort_frames(&mut txt_frames);
 
     if txt_frames.is_empty() {
         return Err(anyhow!("No frame_*.txt files found in {}", source_dir.display()));

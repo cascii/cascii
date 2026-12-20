@@ -34,7 +34,7 @@ impl FullCFramePack {
 fn collect_cframe_paths(source_dir: &Path) -> Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = WalkDir::new(source_dir).min_depth(1).max_depth(1).into_iter().filter_map(|entry| entry.ok()).map(|entry| entry.into_path()).filter(|path| path.is_file() && path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with("frame_")) && path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("cframe"))).collect();
 
-    paths.sort_by(|left, right| left.file_name().and_then(|name| name.to_str()).cmp(&right.file_name().and_then(|name| name.to_str())));
+    crate::sort_frames(&mut paths);
 
     if paths.is_empty() {
         return Err(anyhow!("No .cframe files found in {}", source_dir.display()));

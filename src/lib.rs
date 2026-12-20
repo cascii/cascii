@@ -124,6 +124,38 @@ pub mod video;
 #[cfg(feature = "cli")]
 mod publication;
 
+/// Sort generated names by frame number without disturbing the lexical slots of other paths.
+#[cfg(feature = "cli")]
+fn sort_frames(paths: &mut [PathBuf]) {
+    paths.sort();
+    let mut numbered = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.strip_prefix("frame_")) else { continue };
+        // Extraction uses %04d and multi-size uses %06d. Short unpadded
+        // names are arbitrary user input with a historical lexical order.
+        if stem.len() < 4 || !stem.bytes().all(|b| b.is_ascii_digit()) {continue;}
+        if let Ok(number) = stem.parse::<u64>() {
+            numbered.push((number, index));
+        }
+    }
+    if numbered.windows(2).all(|pair| pair[0].0 <= pair[1].0) {return;}
+    let slots: Vec<_> = numbered.iter().map(|&(_, index)| index).collect();
+    numbered.sort_unstable();
+    let ordered: Vec<_> = numbered.iter().map(|&(_, index)| std::mem::take(&mut paths[index])).collect();
+    for (slot, path) in slots.into_iter().zip(ordered) {paths[slot] = path;}
+}
+
+#[cfg(all(test, feature = "cli"))]
+#[test]
+fn frame_sort_keeps_unrelated_filenames_lexical() {
+    let mut names = ["z.png", "frame_10000.png", "a.png", "frame_9999.png", "frame_1001.png"].map(PathBuf::from);
+    let mut unpadded = ["frame_2.cframe", "frame_10.cframe"].map(PathBuf::from);
+    sort_frames(&mut unpadded);
+    assert_eq!(unpadded[0], PathBuf::from("frame_10.cframe"));
+    sort_frames(&mut names);
+    assert_eq!(names, ["a.png", "frame_1001.png", "frame_9999.png", "frame_10000.png", "z.png"].map(PathBuf::from));
+}
+
 pub use frame::{image_bytes_to_frame, image_bytes_to_frames, image_to_frame, ImageFrame};
 
 /// A cheap, clonable cancellation flag shared between a running conversion and
@@ -1040,9 +1072,7 @@ impl AsciiConverter {
     }
 
     fn convert_video_to_video_inner<F: Fn(Progress) + Send + Sync>(&self, input: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, to_video_opts: &ToVideoOptions, temp_dir: &Path, progress_callback: &F) -> Result<ConversionResult> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc::sync_channel;
-        use std::sync::Arc;
         use std::thread;
 
         // Phase 1: Extract frames from video
@@ -1060,7 +1090,7 @@ impl AsciiConverter {
 
         // Collect and sort PNG frame paths
         let mut png_paths: Vec<PathBuf> = WalkDir::new(temp_dir).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()).map(|e| e.into_path()).filter(|p| p.extension().map(|e| e == "png").unwrap_or(false)).collect();
-        png_paths.sort();
+        sort_frames(&mut png_paths);
 
         let total_frames = png_paths.len();
         if total_frames == 0 {
@@ -1074,87 +1104,58 @@ impl AsciiConverter {
         let background_analysis = convert::background_analysis_for_mode(ascii_chars, conv_opts.cell_color_mode, conv_opts.bg_fit_quality)?;
         let bg_threshold = conv_opts.resolve_bg_threshold();
         let first_frame = convert::image_to_ascii_frame_data_with_analysis(&png_paths[0], conv_opts.font_ratio, conv_opts.luminance, bg_threshold, conv_opts.columns, ascii_chars, conv_opts.cell_color_mode, conv_opts.bg_fit_quality, background_analysis.as_ref())?;
-        let mut pixel_w = first_frame.width_chars * atlas.cell_width;
-        let mut pixel_h = first_frame.height_chars * atlas.cell_height;
-        // H.264 requires even dimensions
-        if pixel_w % 2 != 0 {
-            pixel_w += 1;
-        }
-        if pixel_h % 2 != 0 {
-            pixel_h += 1;
-        }
-
-        // Phase 5: Spawn ffmpeg encoder
-        let mut child = Some(render::spawn_ffmpeg_encoder(pixel_w, pixel_h, video_opts.fps, to_video_opts.crf, audio_path.as_deref(), &to_video_opts.output_path, &self.ffmpeg_config)?);
-        let mut stdin = Some(child.as_mut().and_then(|child| child.stdin.take()).ok_or_else(|| anyhow!("failed to open ffmpeg stdin pipe"))?);
-        let use_colors = conv_opts.output_mode != OutputMode::TextOnly;
+        let grid = (first_frame.width_chars, first_frame.height_chars);
+        let (pixel_w, pixel_h) = render::pixel_dimensions(&first_frame, &atlas)?;
+        let command = render::encoder_command(pixel_w, pixel_h, video_opts.fps, to_video_opts.crf, audio_path.as_deref(), &self.ffmpeg_config);
+        let use_colors = to_video_opts.use_colors.unwrap_or(conv_opts.output_mode != OutputMode::TextOnly);
 
         // Phase 6: Process frames in batches
         let batch_size = 100;
-        let completed = Arc::new(AtomicUsize::new(0));
+        let mut completed = 0usize;
 
         progress_callback(Progress::rendering_video(0, total_frames));
 
-        thread::scope(|scope| -> Result<()> {
-            let (sender, receiver) = sync_channel::<Result<Vec<convert::AsciiFrameData>>>(2);
-            // The first frame was already converted for the resolution probe; feed it as the first batch instead of decoding it again.
-            let _ = sender.send(Ok(vec![first_frame]));
-            let worker = scope.spawn(move || {
-                for batch_start in (1..total_frames).step_by(batch_size) {
-                    let batch_end = (batch_start + batch_size).min(total_frames);
-                    let batch = &png_paths[batch_start..batch_end];
-                    let frame_data: Result<Vec<convert::AsciiFrameData>> = batch.par_iter().map(|path| convert::image_to_ascii_frame_data_with_analysis(path, conv_opts.font_ratio, conv_opts.luminance, bg_threshold, conv_opts.columns, ascii_chars, conv_opts.cell_color_mode, conv_opts.bg_fit_quality, background_analysis.as_ref())).collect();
-                    if sender.send(frame_data).is_err() {
-                        return;
-                    }
-                }
-            });
-
-            let mut rgb_buf = Vec::new();
-            for frame_data in receiver {
-                let frame_data = frame_data?;
-
-                // Render and pipe sequentially (preserves frame order)
-                for frame in &frame_data {
-                    if self.cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
-                        drop(stdin.take());
-                        if let Some(mut encoder) = child.take() {
-                            let _ = encoder.kill();
-                            let _ = encoder.wait();
+        video::encode(command, &to_video_opts.output_path, self.cancel_token.as_ref(), |stdin| {
+            thread::scope(|scope| -> Result<()> {
+                let (sender, receiver) = sync_channel::<Result<Vec<convert::AsciiFrameData>>>(2);
+                // The first frame was already converted for the resolution probe; feed it as the first batch instead of decoding it again.
+                let _ = sender.send(Ok(vec![first_frame]));
+                let worker = scope.spawn(move || {
+                    for batch_start in (1..total_frames).step_by(batch_size) {
+                        let batch_end = (batch_start + batch_size).min(total_frames);
+                        let batch = &png_paths[batch_start..batch_end];
+                        let frame_data: Result<Vec<convert::AsciiFrameData>> = batch.par_iter().map(|path| {video::check_cancel(self.cancel_token.as_ref())?; convert::image_to_ascii_frame_data_with_analysis(path, conv_opts.font_ratio, conv_opts.luminance, bg_threshold, conv_opts.columns, ascii_chars, conv_opts.cell_color_mode, conv_opts.bg_fit_quality, background_analysis.as_ref())}).collect();
+                        if sender.send(frame_data).is_err() {
+                            return;
                         }
-                        return Err(Cancelled.into());
                     }
-                    render::render_ascii_frame_into_rgb(frame, &atlas, use_colors, &mut rgb_buf);
-                    if let Err(e) = stdin.as_mut().unwrap().write_all(&rgb_buf) {
-                        drop(stdin.take());
-                        let output = child.take().unwrap().wait_with_output().context("waiting for ffmpeg")?;
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        return Err(anyhow!("ffmpeg encoding failed: {} (stderr: {})", e, stderr));
-                    }
+                });
 
-                    let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                    let current_percent = current.checked_mul(100).and_then(|value| value.checked_div(total_frames)).unwrap_or(0);
-                    let last_percent = if current > 1 {((current - 1) * 100) / total_frames} else {0};
+                let mut rgb_buf = Vec::new();
+                for frame_data in receiver {
+                    let frame_data = frame_data?;
 
-                    if current_percent > last_percent || current == total_frames {
-                        progress_callback(Progress::rendering_video(current, total_frames));
+                    // Render and pipe sequentially (preserves frame order)
+                    for frame in &frame_data {
+                        video::check_cancel(self.cancel_token.as_ref())?;
+                        anyhow::ensure!((frame.width_chars, frame.height_chars) == grid, "frame {} has inconsistent dimensions", completed + 1);
+                        render::render_ascii_frame_into_rgb(frame, &atlas, use_colors, &mut rgb_buf);
+                        stdin.write_all(&rgb_buf).context("writing ffmpeg frame")?;
+                        completed += 1;
+                        let current = completed;
+                        let current_percent = current.checked_mul(100).and_then(|value| value.checked_div(total_frames)).unwrap_or(0);
+                        let last_percent = if current > 1 {((current - 1) * 100) / total_frames} else {0};
+
+                        if current_percent > last_percent || current == total_frames {
+                            progress_callback(Progress::rendering_video(current, total_frames));
+                        }
                     }
                 }
-            }
 
-            worker.join().map_err(|_| anyhow!("frame conversion worker panicked"))?;
-            Ok(())
+                worker.join().map_err(|_| anyhow!("frame conversion worker panicked"))?;
+                Ok(())
+            })
         })?;
-
-        // Close stdin to signal end of input
-        drop(stdin.take());
-
-        // Wait for ffmpeg to finish
-        let output = child.take().unwrap().wait_with_output().context("waiting for ffmpeg")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("ffmpeg encoding failed: {}", stderr));
-        }
 
         // Phase 7: Complete
         progress_callback(Progress::complete(total_frames));
@@ -1172,8 +1173,6 @@ impl AsciiConverter {
     /// Scans the directory for .cframe files first; if none found, falls back to .txt files.
     /// Renders each frame using the glyph atlas and pipes to ffmpeg.
     pub fn render_frames_to_video<F: Fn(Progress) + Send + Sync>(&self, input_dir: &Path, fps: u32, to_video_opts: &ToVideoOptions, progress_callback: F) -> Result<ConversionResult> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
 
         // Scan for .cframe files first, then fall back to .txt
         let mut frame_paths: Vec<PathBuf> = WalkDir::new(input_dir).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()).map(|e| e.into_path()).filter(|p| p.extension().map(|e| e == "cframe").unwrap_or(false)).collect();
@@ -1184,7 +1183,7 @@ impl AsciiConverter {
             frame_paths = WalkDir::new(input_dir).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()).map(|e| e.into_path()).filter(|p| p.extension().map(|e| e == "txt").unwrap_or(false) && p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with("frame_")).unwrap_or(false)).collect();
         }
 
-        frame_paths.sort();
+        sort_frames(&mut frame_paths);
 
         let total_frames = frame_paths.len();
         if total_frames == 0 {
@@ -1201,15 +1200,8 @@ impl AsciiConverter {
             convert::read_txt_to_frame_data(&frame_paths[0])?
         };
 
-        let mut pixel_w = first_frame.width_chars * atlas.cell_width;
-        let mut pixel_h = first_frame.height_chars * atlas.cell_height;
-        if !pixel_w.is_multiple_of(2) {
-            pixel_w += 1;
-        }
-        if !pixel_h.is_multiple_of(2) {
-            pixel_h += 1;
-        }
-
+        let grid = (first_frame.width_chars, first_frame.height_chars);
+        let (pixel_w, pixel_h) = render::pixel_dimensions(&first_frame, &atlas)?;
         // Check for audio.mp3 in the directory
         let audio_path = if to_video_opts.mux_audio {
             let ap = input_dir.join("audio.mp3");
@@ -1222,57 +1214,36 @@ impl AsciiConverter {
             None
         };
 
-        // Spawn ffmpeg encoder
-        let mut child = render::spawn_ffmpeg_encoder(pixel_w, pixel_h, fps, to_video_opts.crf, audio_path.as_deref(), &to_video_opts.output_path, &self.ffmpeg_config)?;
-        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("failed to open ffmpeg stdin pipe"))?;
-
+        let command = render::encoder_command(pixel_w, pixel_h, fps, to_video_opts.crf, audio_path.as_deref(), &self.ffmpeg_config);
         // Process frames in batches
         let batch_size = 100;
-        let completed = Arc::new(AtomicUsize::new(0));
+        let mut completed = 0usize;
         let render_with_colors = to_video_opts.use_colors.unwrap_or(use_cframes);
         progress_callback(Progress::rendering_video(0, total_frames));
 
-        let mut rgb_buf = Vec::new();
-        for batch_start in (0..total_frames).step_by(batch_size) {
-            let batch_end = (batch_start + batch_size).min(total_frames);
-            let batch = &frame_paths[batch_start..batch_end];
-
-            // Read batch in parallel
-            let frame_data: Vec<convert::AsciiFrameData> = batch.par_iter().map(|path| if use_cframes {convert::read_cframe_to_frame_data(path)} else {convert::read_txt_to_frame_data(path)}).collect::<Result<Vec<_>>>()?;
-
-            // Render and pipe sequentially
-            for frame in &frame_data {
-                if self.cancel_token.as_ref().is_some_and(|token| token.is_cancelled()) {
-                    drop(stdin);
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Cancelled.into());
-                }
+        video::encode(command, &to_video_opts.output_path, self.cancel_token.as_ref(), |stdin| {
+            let mut rgb_buf = Vec::new();
+            let mut emit = |frame: &convert::AsciiFrameData| -> Result<()> {
+                video::check_cancel(self.cancel_token.as_ref())?;
+                anyhow::ensure!((frame.width_chars, frame.height_chars) == grid, "frame {} has inconsistent dimensions", completed + 1);
                 render::render_ascii_frame_into_rgb(frame, &atlas, render_with_colors, &mut rgb_buf);
-                if let Err(e) = stdin.write_all(&rgb_buf) {
-                    drop(stdin);
-                    let output = child.wait_with_output().context("waiting for ffmpeg")?;
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(anyhow!("ffmpeg encoding failed: {} (stderr: {})", e, stderr));
+                stdin.write_all(&rgb_buf).context("writing ffmpeg frame")?;
+                completed += 1;
+                if completed * 100 / total_frames > (completed - 1) * 100 / total_frames || completed == total_frames {
+                    progress_callback(Progress::rendering_video(completed, total_frames));
                 }
-
-                let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
-                let current_percent = current.checked_mul(100).and_then(|value| value.checked_div(total_frames)).unwrap_or(0);
-                let last_percent = if current > 1 {((current - 1) * 100) / total_frames} else {0};
-
-                if current_percent > last_percent || current == total_frames {
-                    progress_callback(Progress::rendering_video(current, total_frames));
-                }
+                Ok(())
+            };
+            emit(&first_frame)?;
+            for batch in frame_paths[1..].chunks(batch_size) {
+                let frames = batch.par_iter().map(|path| {
+                    video::check_cancel(self.cancel_token.as_ref())?;
+                    if use_cframes {convert::read_cframe_to_frame_data(path)} else {convert::read_txt_to_frame_data(path)}
+                }).collect::<Result<Vec<_>>>()?;
+                for frame in &frames {emit(frame)?;}
             }
-        }
-
-        drop(stdin);
-
-        let output = child.wait_with_output().context("waiting for ffmpeg")?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(anyhow!("ffmpeg encoding failed: {}", stderr));
-        }
+            Ok(())
+        })?;
 
         progress_callback(Progress::complete(total_frames));
 

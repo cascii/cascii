@@ -339,7 +339,12 @@ fn compare_frames(left: &LoadedFrame, right: &LoadedFrame, mode: LoopMatchMode, 
     let literal_similarity = 1.0 - literal_mismatches as f32 / sample_divisor;
     let occupancy_similarity = 1.0 - occupancy_mismatches as f32 / sample_divisor;
     let glyph_similarity = 1.0 - glyph_distance / sample_divisor;
-    let text_similarity = (literal_similarity * 0.65 + occupancy_similarity * 0.15 + glyph_similarity * 0.20).clamp(0.0, 1.0);
+    let text_similarity = if literal_mismatches == 0 {
+        // Weighted f32 addition can round three perfect components below unity.
+        1.0
+    } else {
+        (literal_similarity * 0.65 + occupancy_similarity * 0.15 + glyph_similarity * 0.20).clamp(0.0, 1.0)
+    };
 
     if !compare_color {
         return FrameMetrics {combined: text_similarity, text: text_similarity, color: None};
@@ -661,6 +666,17 @@ mod tests {
         fs::write(root.join("frame_0001.cframe"), "keep")?;
         assert!(repeat_loop(root, &load_text_frames(root)?, 0, 0).is_err());
         assert_eq!(load_text_frames(root)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn identical_text_meets_unity_threshold() -> Result<()> {
+        let d = TempDir::new()?;
+        for (i, glyph) in ["A", "B", "A", "B"].iter().enumerate() {
+            write_text(d.path(), i, glyph);
+        }
+        let matches = detect_frame_loops(d.path(), &options(LoopMatchMode::VisualText, 2, 2, 1.0))?;
+        assert_eq!(matches[0].confidence, 1.0);
         Ok(())
     }
 
