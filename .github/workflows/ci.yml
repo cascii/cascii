@@ -44,6 +44,10 @@ jobs:
           path: target
           key: ${{ runner.os }}-cargo-build-target-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Test output status reporting
+        if: matrix.rust == 'stable' && runner.os == 'Linux'
+        run: python3 -B .github/conformance/test_report.py
+
       - name: Run clippy
         run: cargo clippy -- -D warnings
         if: matrix.rust == 'stable'
@@ -69,24 +73,22 @@ jobs:
         with:
           fetch-depth: 0
       
-      - name: Get current version
-        id: current
-        run: echo "version=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)" >> $GITHUB_OUTPUT
-      
-      - name: Get base version
-        id: base
-        run: |
-          git checkout ${{ github.base_ref }}
-          echo "version=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)" >> $GITHUB_OUTPUT
-      
       - name: Compare versions
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          echo "Base version: ${{ steps.base.outputs.version }}"
-          echo "Current version: ${{ steps.current.outputs.version }}"
-          if [ "${{ steps.base.outputs.version }}" = "${{ steps.current.outputs.version }}" ]; then
+          # Workflow-only changes do not ship a new crate.
+          if git diff --quiet "$BASE...$HEAD" -- . ':(exclude).github/workflows/**' ':(exclude).github/conformance/**'; then
+            echo "Only CI files changed."
+            exit 0
+          fi
+          base_version=$(git show "$BASE:Cargo.toml" | grep '^version = ' | head -1)
+          current_version=$(grep '^version = ' Cargo.toml | head -1)
+          echo "Base $base_version"
+          echo "Current $current_version"
+          if [ "$base_version" = "$current_version" ]; then
             echo "⚠️  Version not bumped in Cargo.toml"
             echo "Please update the version in Cargo.toml before merging"
             exit 1
-          else
-            echo "✅ Version bumped from ${{ steps.base.outputs.version }} to ${{ steps.current.outputs.version }}"
           fi

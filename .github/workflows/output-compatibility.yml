@@ -1,0 +1,45 @@
+name: Output compatibility
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open PR number reviewed by a maintainer
+        required: true
+        type: string
+      sha:
+        description: Full reviewed head SHA, including for forks
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  report:
+    if: github.repository == 'cascii/cascii' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment:
+      name: output-compatibility
+      deployment: false
+    timeout-minutes: 55
+    concurrency:
+      group: output-${{ github.event.pull_request.number || inputs.pr }}-${{ github.event.pull_request.head.sha || inputs.sha }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    steps:
+      # Only load the trusted workflow revision. Never run PR code here.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          sparse-checkout: .github/conformance
+          persist-credentials: false
+      - name: Report output compatibility on the reviewed commit
+        env:
+          PUBLIC_TOKEN: ${{ github.token }}
+          SUITE_TOKEN: ${{ secrets.OUTPUT_SUITE_ACTIONS }}
+        run: python3 -I .github/conformance/report.py
