@@ -143,9 +143,9 @@ impl StoredFrame {
         ensure!(count == rows as usize, "text frame dimensions or characters do not match metadata");
         ensure!(self.cframe.is_some() == color, "frame color payload does not match metadata");
         if let Some(bytes) = &self.cframe {
-            let body = color_body(bytes, columns, rows)?;
+            let cells = color_cells(bytes, columns, rows)?;
             let glyphs = self.text.bytes().filter(|&b| b != b'\n');
-            ensure!(self.text.ends_with('\n') && body.chunks_exact(4).map(|cell| cell[0]).eq(glyphs), "text and color glyphs disagree");
+            ensure!(self.text.ends_with('\n') && cells.iter().map(|cell| cell[0]).eq(glyphs), "text and color glyphs disagree");
         }
         Ok(())
     }
@@ -162,23 +162,24 @@ pub(crate) fn decode_payload(bytes: std::borrow::Cow<'_, [u8]>, columns: u32, ro
         frame.validate(columns, rows, false)?;
         return Ok(frame);
     }
-    let body = color_body(&bytes, columns, rows)?;
-    let mut text = String::with_capacity(body.len() / 4 + rows as usize);
-    for row in body.chunks_exact(columns as usize * 4) {
-        text.extend(row.chunks_exact(4).map(|cell| char::from(cell[0])));
+    let cells = color_cells(&bytes, columns, rows)?;
+    let mut text = String::with_capacity(cells.len() + rows as usize);
+    for row in cells.chunks_exact(columns as usize) {
+        text.extend(row.iter().map(|cell| char::from(cell[0])));
         text.push('\n');
     }
     Ok(StoredFrame {text, cframe: Some(bytes.into_owned())})
 }
 
 // Both callers bound the grid before computing offsets.
-fn color_body(bytes: &[u8], columns: u32, rows: u32) -> Result<&[u8]> {
+fn color_cells(bytes: &[u8], columns: u32, rows: u32) -> Result<&[[u8; 4]]> {
     let cells = columns as usize * rows as usize;
     let base = 8 + cells * 4;
     ensure!(bytes.len() >= base && read_u32(bytes, 0)? == columns && read_u32(bytes, 4)? == rows, "cframe dimensions or length mismatch");
     ensure!(bytes.len() == base || (bytes.len() == base + 1 + cells * 3 && bytes[base] == 1), "invalid cframe extension");
-    let body = &bytes[8..base];
-    ensure!(body.chunks_exact(4).all(|cell| (32..=126).contains(&cell[0])), "invalid cframe glyph");
+    let (body, remainder) = bytes[8..base].as_chunks::<4>();
+    debug_assert!(remainder.is_empty());
+    ensure!(body.iter().all(|cell| (32..=126).contains(&cell[0])), "invalid cframe glyph");
     Ok(body)
 }
 
