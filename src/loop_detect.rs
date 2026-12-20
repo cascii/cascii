@@ -110,7 +110,7 @@ impl<'a> FrameComparisonCache<'a> {
 }
 
 struct RampLookup {
-    positions: [i16; 256],
+    positions: [isize; 256],
     max_distance: f32,
 }
 
@@ -125,7 +125,7 @@ impl RampLookup {
 
         let mut positions = [-1; 256];
         for (index, byte) in ramp.bytes().enumerate() {
-            positions[byte as usize] = index as i16;
+            positions[byte as usize] = index as isize;
         }
 
         Ok(Self {positions, max_distance: ramp.len().saturating_sub(1).max(1) as f32})

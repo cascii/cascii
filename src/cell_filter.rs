@@ -161,8 +161,8 @@ fn luminance_rgb_at(data: &[u8], width: usize, row: usize, col: usize) -> u8 {
 /// Maps ASCII glyphs to a 0-255 pseudo-luminance from their position in an ascii ramp (dark chars first), for filtering text-only frames.
 #[derive(Clone, Debug)]
 pub struct RampLuminance {
-    positions: [i16; 256],
-    scale_max: u16,
+    positions: [isize; 256],
+    scale_max: usize,
 }
 
 impl RampLuminance {
@@ -174,14 +174,14 @@ impl RampLuminance {
             return Err(anyhow!("ascii ramp must contain only ASCII characters"));
         }
 
-        let mut positions = [-1i16; 256];
+        let mut positions = [-1isize; 256];
         for (index, byte) in ramp.bytes().enumerate() {
             if positions[byte as usize] < 0 {
-                positions[byte as usize] = index as i16;
+                positions[byte as usize] = index as isize;
             }
         }
 
-        Ok(Self {positions, scale_max: (ramp.len() - 1).max(1) as u16})
+        Ok(Self {positions, scale_max: (ramp.len() - 1).max(1)})
     }
 
     /// `None` when the character is not ASCII or not part of the ramp.
@@ -194,7 +194,7 @@ impl RampLuminance {
         if position < 0 {
             return None;
         }
-        Some(((position as u32 * 255) / self.scale_max as u32) as u8)
+        Some(((position as u128 * 255) / self.scale_max as u128) as u8)
     }
 
     /// Characters absent from the ramp pass (return `true`).

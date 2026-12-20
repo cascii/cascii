@@ -88,15 +88,7 @@ pub(crate) fn fit_image_to_ascii_with_cell_backgrounds_with_context(image_path: 
 }
 
 pub(crate) fn fit_rgb_to_ascii_with_context(mut image: image::RgbImage, font_ratio: f32, threshold: u8, background_threshold: u8, columns: Option<u32>, context: &OptimizedBackgroundAnalysisContext) -> Result<AsciiFrameData> {
-    let (original_width, original_height) = image.dimensions();
-    let (width_chars, height_chars) = if let Some(columns) = columns {
-        let rows = (original_height as f32 / original_width as f32 * columns as f32 * font_ratio).round() as u32;
-        (columns, rows.max(1))
-    } else {
-        let rows = (original_height as f32 * font_ratio).round() as u32;
-        (original_width, rows.max(1))
-    };
-
+    let (width_chars, height_chars) = crate::frame::grid(image.dimensions(), columns, font_ratio, i32::MAX as u64 / (3 * u64::from(context.cell_width) * u64::from(context.cell_height)))?;
     let target_width = width_chars * context.cell_width;
     let target_height = height_chars * context.cell_height;
     if image.dimensions() != (target_width, target_height) {

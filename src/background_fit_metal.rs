@@ -104,8 +104,7 @@ pub(crate) fn background_analysis_context(ascii_chars: &[u8], quality: BgFitQual
 pub(crate) fn fit_rgb_to_ascii_with_context(mut image: RgbImage, font_ratio: f32, threshold: u8, background_threshold: u8, columns: Option<u32>, context: &MetalBackgroundContext) -> Result<AsciiFrameData> {
     let (width, height) = image.dimensions();
     ensure!(width > 0 && height > 0 && font_ratio.is_finite() && font_ratio > 0.0, "invalid Metal input dimensions or font ratio");
-    let columns = columns.unwrap_or(width);
-    let rows = (height as f32 / width as f32 * columns as f32 * font_ratio).round().max(1.0) as u32;
+    let (columns, rows) = crate::frame::grid((width, height), Some(columns.unwrap_or(width)), font_ratio, 262_144)?;
     let cells = columns.checked_mul(rows).filter(|&cells| cells > 0 && cells <= 262_144).context("Metal grid must contain 1 to 262144 cells")?;
     let target_width = columns.checked_mul(context.cell_width).context("Metal image width overflow")?;
     let target_height = rows.checked_mul(context.cell_height).context("Metal image height overflow")?;

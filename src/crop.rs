@@ -60,15 +60,16 @@ pub fn crop_frames(source_dir: &Path, top: usize, bottom: usize, left: usize, ri
     let frame_height = first_lines.len();
     let frame_width = first_lines[0].chars().count();
 
-    if top + bottom >= frame_height {
-        return Err(anyhow!("Crop rows ({} top + {} bottom = {}) exceed frame height ({})", top, bottom, top + bottom, frame_height));
+    if top.saturating_add(bottom) >= frame_height {
+        return Err(anyhow!("Crop rows ({} top + {} bottom = {}) exceed frame height ({})", top, bottom, top.saturating_add(bottom), frame_height));
     }
-    if left + right >= frame_width {
-        return Err(anyhow!("Crop columns ({} left + {} right = {}) exceed frame width ({})", left, right, left + right, frame_width));
+    if left.saturating_add(right) >= frame_width {
+        return Err(anyhow!("Crop columns ({} left + {} right = {}) exceed frame width ({})", left, right, left.saturating_add(right), frame_width));
     }
 
-    let new_width = (frame_width - left - right) as u32;
-    let new_height = (frame_height - top - bottom) as u32;
+    let new_width = u32::try_from(frame_width - left - right)?;
+    let new_height = u32::try_from(frame_height - top - bottom)?;
+    let staged = tempfile::tempdir_in(output_dir)?;
     let mut total_size: u64 = 0;
 
     for (idx, txt_path) in txt_frames.iter().enumerate() {
@@ -78,6 +79,8 @@ pub fn crop_frames(source_dir: &Path, top: usize, bottom: usize, left: usize, ri
         let content = fs::read_to_string(txt_path).with_context(|| format!("reading {}", txt_path.display()))?;
         let lines: Vec<&str> = content.lines().collect();
 
+        anyhow::ensure!(lines.len() == frame_height && lines.iter().all(|row| row.chars().count() == frame_width),
+            "inconsistent frame dimensions in {}", txt_path.display());
         let mut cropped_lines: Vec<String> = Vec::with_capacity(new_height as usize);
         for line in lines.iter().skip(top).take(new_height as usize) {
             let slice: String = line.chars().skip(left).take(new_width as usize).collect();
@@ -85,7 +88,7 @@ pub fn crop_frames(source_dir: &Path, top: usize, bottom: usize, left: usize, ri
         }
         let cropped_text = cropped_lines.join("\n") + "\n";
 
-        let out_txt = output_dir.join(format!("frame_{:04}.txt", new_idx));
+        let out_txt = staged.path().join(format!("frame_{:04}.txt", new_idx));
         fs::write(&out_txt, &cropped_text).with_context(|| format!("writing {}", out_txt.display()))?;
         total_size += fs::metadata(&out_txt).map(|m| m.len()).unwrap_or(0);
 
@@ -94,11 +97,13 @@ pub fn crop_frames(source_dir: &Path, top: usize, bottom: usize, left: usize, ri
         if cframe_path.exists() {
             let frame_data = read_cframe_to_frame_data(&cframe_path)?;
             let orig_w = frame_data.width_chars as usize;
+            anyhow::ensure!(orig_w == frame_width && frame_data.height_chars as usize == frame_height,
+                "sidecar dimensions disagree with {}", txt_path.display());
 
             let mut cropped_ascii = String::with_capacity((new_width as usize + 1) * new_height as usize);
-            let mut cropped_rgb: Vec<u8> = Vec::with_capacity((new_width * new_height * 3) as usize);
-            let has_bg = frame_data.bg_rgb_colors.len() == (frame_data.width_chars * frame_data.height_chars * 3) as usize;
-            let mut cropped_bg: Vec<u8> = if has_bg {Vec::with_capacity((new_width * new_height * 3) as usize)} else {Vec::new()};
+            let mut cropped_rgb: Vec<u8> = Vec::with_capacity(new_width as usize * new_height as usize * 3);
+            let has_bg = frame_data.bg_rgb_colors.len() == frame_data.rgb_colors.len();
+            let mut cropped_bg: Vec<u8> = if has_bg {Vec::with_capacity(new_width as usize * new_height as usize * 3)} else {Vec::new()};
 
             for row in top..(frame_height - bottom) {
                 for col in left..(frame_width - right) {
@@ -120,12 +125,13 @@ pub fn crop_frames(source_dir: &Path, top: usize, bottom: usize, left: usize, ri
                 cropped_ascii.push('\n');
             }
 
-            let out_cframe = output_dir.join(format!("frame_{:04}.cframe", new_idx));
+            let out_cframe = staged.path().join(format!("frame_{:04}.cframe", new_idx));
             write_cframe_binary(new_width, new_height, &cropped_ascii, &cropped_rgb, if has_bg {Some(cropped_bg.as_slice())} else {None}, &out_cframe)?;
             total_size += fs::metadata(&out_cframe).map(|m| m.len()).unwrap_or(0);
         }
     }
 
+    crate::publication::publish(staged.path(), output_dir, Vec::new())?;
     Ok(CropResult {frame_count: txt_frames.len(), new_width, new_height, total_size})
 }
 
@@ -170,11 +176,11 @@ fn trim_file(path: &Path, trim_left: usize, trim_right: usize, trim_top: usize, 
         }
     }
 
-    if trim_top + trim_bottom >= height {
-        return Err(anyhow!("Trim rows exceed or equal file height ({} >= {}) for {}", trim_top + trim_bottom, height, path.display()));
+    if trim_top.saturating_add(trim_bottom) >= height {
+        return Err(anyhow!("Trim rows exceed or equal file height ({} >= {}) for {}", trim_top.saturating_add(trim_bottom), height, path.display()));
     }
-    if trim_left + trim_right >= width {
-        return Err(anyhow!("Trim columns exceed or equal file width ({} >= {}) for {}", trim_left + trim_right, width, path.display()));
+    if trim_left.saturating_add(trim_right) >= width {
+        return Err(anyhow!("Trim columns exceed or equal file width ({} >= {}) for {}", trim_left.saturating_add(trim_right), width, path.display()));
     }
 
     // Apply vertical trims

@@ -563,6 +563,15 @@ impl Default for ConversionOptions {
 }
 
 impl ConversionOptions {
+    #[cfg(feature = "cli")]
+    fn validate_output_ramp(&self) -> Result<()> {
+        // Both background fitters synthesize a space for an empty candidate set.
+        if self.ascii_chars.is_empty() && self.cell_color_mode.fits_cell_backgrounds() && self.output_mode != OutputMode::TextOnly {
+            return Ok(());
+        }
+        frame::validate_ramp(self.ascii_chars.as_bytes())
+    }
+
     /// Create options with a specific width
     pub fn with_columns(mut self, columns: u32) -> Self {
         self.columns = Some(columns);
@@ -705,6 +714,7 @@ impl AsciiConverter {
         if !config.ascii_chars.is_ascii() {
             return Err(anyhow!("Config contains non-ASCII characters in ascii_chars field. This will cause corrupted output. Please use only ASCII characters."));
         }
+        frame::validate_ramp(config.ascii_chars.as_bytes())?;
         Ok(Self {config, ffmpeg_config: FfmpegConfig::default(), cancel_token: None})
     }
 
@@ -786,6 +796,7 @@ impl AsciiConverter {
     /// # }
     /// ```
     pub fn convert_image(&self, input: &Path, output: &Path, options: &ConversionOptions) -> Result<()> {
+        options.validate_output_ramp()?;
         let ascii_chars = options.ascii_chars.as_bytes();
         convert::convert_image_to_ascii(input, output, options.font_ratio, options.luminance, options.resolve_bg_threshold(), options.columns, ascii_chars, &options.output_mode, options.cell_color_mode, options.bg_fit_quality)
     }
@@ -807,6 +818,7 @@ impl AsciiConverter {
     /// # }
     /// ```
     pub fn image_to_string(&self, input: &Path, options: &ConversionOptions) -> Result<String> {
+        frame::validate_ramp(options.ascii_chars.as_bytes())?;
         let ascii_chars = options.ascii_chars.as_bytes();
         convert::image_to_ascii_string(input, options.font_ratio, options.luminance, options.columns, ascii_chars)
     }
@@ -872,6 +884,7 @@ impl AsciiConverter {
     /// ).unwrap();
     /// ```
     pub fn convert_video_with_progress<F: Fn(usize, usize) + Send + Sync>(&self, input: &Path, output_dir: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, keep_images: bool, progress_callback: Option<F>) -> Result<ConversionResult> {
+        conv_opts.validate_output_ramp()?;
         fs::create_dir_all(output_dir).context("creating output directory")?;
 
 
@@ -960,6 +973,7 @@ impl AsciiConverter {
     /// ).unwrap();
     /// ```
     pub fn convert_video_with_detailed_progress<F: Fn(Progress) + Send + Sync>(&self, input: &Path, output_dir: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, keep_images: bool, progress_callback: F) -> Result<ConversionResult> {
+        conv_opts.validate_output_ramp()?;
         fs::create_dir_all(output_dir).context("creating output directory")?;
 
         // Phase 1: Extract frames from video with progress reporting
@@ -1009,6 +1023,7 @@ impl AsciiConverter {
     ///
     /// Returns the number of frames converted.
     pub fn convert_directory(&self, input_dir: &Path, output_dir: &Path, options: &ConversionOptions, keep_images: bool) -> Result<usize> {
+        options.validate_output_ramp()?;
         fs::create_dir_all(output_dir)?;
         let ascii_chars = options.ascii_chars.as_bytes();
         convert::convert_directory_parallel_with_progress_at_columns(input_dir, output_dir, options.font_ratio, options.luminance, options.resolve_bg_threshold(), options.columns, keep_images, ascii_chars, &options.output_mode, options.cell_color_mode, options.bg_fit_quality, None::<fn(usize, usize)>, self.cancel_token.as_ref())
@@ -1045,6 +1060,7 @@ impl AsciiConverter {
     /// ).unwrap();
     /// ```
     pub fn convert_directory_with_progress<F: Fn(Progress) + Send + Sync>(&self, input_dir: &Path, output_dir: &Path, options: &ConversionOptions, keep_images: bool, progress_callback: F) -> Result<usize> {
+        options.validate_output_ramp()?;
         fs::create_dir_all(output_dir)?;
         let ascii_chars = options.ascii_chars.as_bytes();
         convert::convert_directory_parallel_with_detailed_progress_at_columns(input_dir, output_dir, options.font_ratio, options.luminance, options.resolve_bg_threshold(), options.columns, keep_images, ascii_chars, &options.output_mode, options.cell_color_mode, options.bg_fit_quality, &progress_callback, self.cancel_token.as_ref())
@@ -1067,6 +1083,7 @@ impl AsciiConverter {
     /// renders the ASCII characters to pixel buffers, and pipes them to
     /// ffmpeg to produce an output MP4 video.
     pub fn convert_video_to_video<F: Fn(Progress) + Send + Sync>(&self, input: &Path, video_opts: &VideoOptions, conv_opts: &ConversionOptions, to_video_opts: &ToVideoOptions, progress_callback: F) -> Result<ConversionResult> {
+        conv_opts.validate_output_ramp()?;
         let temp = tempfile::tempdir().context("creating movie workspace")?;
         self.convert_video_to_video_inner(input, video_opts, conv_opts, to_video_opts, temp.path(), &progress_callback)
     }

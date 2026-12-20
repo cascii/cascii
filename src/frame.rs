@@ -4,7 +4,8 @@
 //! subprocesses, no threads — so it compiles and runs on any target, including
 //! `wasm32-unknown-unknown` (build the crate with `default-features = false`).
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use std::borrow::Cow;
 use image::{DynamicImage, RgbImage};
 
 use crate::cell_filter::luminance_rgb;
@@ -29,6 +30,11 @@ pub struct ImageFrame {
 }
 
 impl ImageFrame {
+    /// Validate manually constructed frames before encoding.
+    pub fn try_cframe_bytes(&self) -> Result<Vec<u8>> {
+        try_encode_cframe(self.width, self.height, &self.text, &self.rgb, None)
+    }
+
     /// Encode this frame as `.cframe` bytes (foreground colors only).
     pub fn cframe_bytes(&self) -> Vec<u8> {
         encode_cframe(self.width, self.height, &self.text, &self.rgb, None)
@@ -48,16 +54,10 @@ pub fn image_bytes_to_frames(bytes: &[u8], options: &ConversionOptions, sizes: &
     if options.cell_color_mode != CellColorMode::ForegroundOnly {
         bail!("in-memory conversion supports only CellColorMode::ForegroundOnly");
     }
-    if !options.font_ratio.is_finite() || options.font_ratio <= 0.0 || options.ascii_chars.is_empty() || !options.ascii_chars.bytes().all(|byte| (32..=126).contains(&byte)) {
-        bail!("invalid font ratio or printable ASCII ramp");
-    }
-    let rgb = image.to_rgb8();
+    ensure!(options.font_ratio.is_finite() && options.font_ratio > 0. && validate_ramp(options.ascii_chars.as_bytes()).is_ok(), "invalid font ratio or printable ASCII ramp");
+    let rgb = image.into_rgb8();
     sizes.values().iter().map(|&columns| {
-        let rows = (f64::from(rgb.height()) / f64::from(rgb.width()) * f64::from(columns) * f64::from(options.font_ratio)).round().max(1.0);
-        if rows * f64::from(columns) > crate::multisize::MAX_FRAME_CELLS as f64 {
-            bail!("requested grid is too large");
-        }
-        let (text, width, height, rgb) = rgb_image_to_ascii_with_colors(rgb.clone(), options.font_ratio, options.luminance, Some(columns), options.ascii_chars.as_bytes());
+        let (text, width, height, rgb) = rgb_image_to_ascii_with_colors(Cow::Borrowed(&rgb), options.font_ratio, options.luminance, Some(columns), options.ascii_chars.as_bytes())?;
         Ok(ImageFrame {text, width, height, rgb})
     }).collect()
 }
@@ -69,32 +69,43 @@ pub fn image_to_frame(image: &DynamicImage, options: &ConversionOptions) -> Resu
     if options.cell_color_mode != CellColorMode::ForegroundOnly {
         bail!("in-memory conversion supports only CellColorMode::ForegroundOnly");
     }
-    if options.ascii_chars.is_empty() {
-        bail!("ascii_chars must not be empty");
-    }
-    let (text, width, height, rgb) = rgb_image_to_ascii_with_colors(image.to_rgb8(), options.font_ratio, options.luminance, options.columns, options.ascii_chars.as_bytes());
+    validate_ramp(options.ascii_chars.as_bytes())?;
+    let source = match image.as_rgb8() {
+        Some(rgb) => Cow::Borrowed(rgb),
+        None => Cow::Owned(image.to_rgb8()),
+    };
+    let (text, width, height, rgb) = rgb_image_to_ascii_with_colors(source, options.font_ratio, options.luminance, options.columns, options.ascii_chars.as_bytes())?;
     Ok(ImageFrame {text, width, height, rgb})
 }
 
-/// Returns (ascii_string, width, height, rgb_bytes)
-/// rgb_bytes is a flat Vec<u8> with 3 bytes (R, G, B) per character, row-major order
-pub(crate) fn rgb_image_to_ascii_with_colors(mut img: RgbImage, font_ratio: f32, threshold: u8, columns: Option<u32>, ascii_chars: &[u8]) -> (String, u32, u32, Vec<u8>) {
-    let (orig_w, orig_h) = img.dimensions();
-    let (target_w, target_h) = if let Some(cols) = columns {
-        let w = cols;
-        let h = (orig_h as f32 / orig_w as f32 * cols as f32 * font_ratio).round() as u32;
-        (w, h.max(1))
+pub(crate) fn validate_ramp(ramp: &[u8]) -> Result<()> {
+    ensure!(!ramp.is_empty(), "ascii_chars must not be empty");
+    ensure!(ramp.iter().all(|b| (32..=126).contains(b)), "character ramp must contain printable ASCII");
+    Ok(())
+}
+
+// Check the same f32 rounding that determines output bytes, including when
+// columns are inherited from an already scaled video frame.
+pub(crate) fn grid((width, height): (u32, u32), columns: Option<u32>, ratio: f32, limit: u64) -> Result<(u32, u32)> {
+    ensure!(width > 0 && height > 0 && columns != Some(0), "grid dimensions must be positive");
+    ensure!(ratio.is_finite() && ratio > 0., "font ratio must be finite and positive");
+    let rows = match columns {
+        Some(cols) => height as f32 / width as f32 * cols as f32 * ratio,
+        None => height as f32 * ratio,
+    }.round().max(1.) as u32;
+    let cols = columns.unwrap_or(width);
+    ensure!(u64::from(cols) * u64::from(rows) <= limit, "requested grid is too large");
+    Ok((cols, rows))
+}
+
+pub(crate) fn rgb_image_to_ascii_with_colors(img: Cow<'_, RgbImage>, font_ratio: f32, threshold: u8, columns: Option<u32>, ascii_chars: &[u8]) -> Result<(String, u32, u32, Vec<u8>)> {
+    validate_ramp(ascii_chars)?;
+    let (target_w, target_h) = grid(img.dimensions(), columns, font_ratio, crate::multisize::MAX_FRAME_CELLS)?;
+    let img = if img.dimensions() == (target_w, target_h) {
+        img.into_owned()
     } else {
-        let w = orig_w;
-        let h = (orig_h as f32 * font_ratio).round() as u32;
-        (w, h.max(1))
+        image::imageops::resize(&*img, target_w, target_h, image::imageops::FilterType::Triangle)
     };
-
-    if target_w != orig_w || target_h != orig_h {
-        let dyn_img = DynamicImage::ImageRgb8(img);
-        img = dyn_img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle).to_rgb8();
-    }
-
     let (w, h) = img.dimensions();
     let rgb_data = img.into_raw();
     let mut out = String::with_capacity((w as usize + 1) * (h as usize));
@@ -105,7 +116,7 @@ pub(crate) fn rgb_image_to_ascii_with_colors(mut img: RgbImage, font_ratio: f32,
         }
         out.push('\n');
     }
-    (out, w, h, rgb_data)
+    Ok((out, w, h, rgb_data))
 }
 
 pub(crate) fn char_for(luma: u8, threshold: u8, ascii_chars: &[u8]) -> char {
@@ -113,13 +124,13 @@ pub(crate) fn char_for(luma: u8, threshold: u8, ascii_chars: &[u8]) -> char {
         return ' ';
     }
 
-    let effective_luma = (luma as u32).saturating_sub(threshold as u32);
-    let range = (255u32).saturating_sub(threshold as u32).max(1);
-    let num_chars_minus_1 = (ascii_chars.len() as u32).saturating_sub(1);
-
-    let idx = (effective_luma * num_chars_minus_1) / range;
-    let idx = idx.min(num_chars_minus_1) as usize;
-
+    let scale = ascii_chars.len() - 1;
+    let luma = usize::from(luma - threshold);
+    let range = usize::from((255 - threshold).max(1));
+    let idx = match luma.checked_mul(scale) {
+        Some(product) => product / range,
+        None => (luma as u128 * scale as u128 / range as u128) as usize,
+    };
     ascii_chars[idx] as char
 }
 
@@ -135,12 +146,31 @@ pub(crate) fn char_for(luma: u8, threshold: u8, ascii_chars: &[u8]) -> char {
 /// Older readers that don't know about the extension still parse the body correctly and ignore the trailing bytes. New readers detect the extension
 /// by looking past the legacy body for the `flags` byte instead of inferring payload presence from total file length.
 pub(crate) fn encode_cframe(width: u32, height: u32, ascii_content: &str, rgb_data: &[u8], bg_rgb_data: Option<&[u8]>) -> Vec<u8> {
-    let cell_count = (width * height) as usize;
-    let mut output = Vec::with_capacity(8 + cell_count * 4 + bg_rgb_data.map_or(0, |background| 1 + background.len()));
+    try_encode_cframe(width, height, ascii_content, rgb_data, bg_rgb_data).expect("invalid ImageFrame, use try_cframe_bytes for untrusted frames")
+}
+
+pub(crate) fn try_encode_cframe(width: u32, height: u32, ascii_content: &str, rgb_data: &[u8], bg_rgb_data: Option<&[u8]>) -> Result<Vec<u8>> {
+    ensure!(width > 0 && height > 0, "cframe dimensions must be non-zero");
+    let cells = (width as usize).checked_mul(height as usize).context("cframe dimension overflow")?;
+    let bytes = cells.checked_mul(3).context("cframe color length overflow")?;
+    ensure!(rgb_data.len() == bytes, "invalid foreground payload: expected {} bytes, got {}", bytes, rgb_data.len());
+    if let Some(bg) = bg_rgb_data {
+        ensure!(bg.len() == bytes, "invalid background payload: expected {} bytes, got {}", bytes, bg.len());
+    }
+    let mut rows = 0usize;
+    for line in ascii_content.lines() {
+        ensure!(line.len() == width as usize && line.is_ascii() && !line.contains('\r'), "invalid ASCII row dimensions or glyphs");
+        rows += 1;
+    }
+    ensure!(rows == height as usize, "invalid ASCII row count");
+    let size = cells.checked_mul(4).and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(bg_rgb_data.map_or(0, |bg| bg.len() + 1))).context("cframe length overflow")?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(size)?;
     output.extend_from_slice(&width.to_le_bytes());
     output.extend_from_slice(&height.to_le_bytes());
 
-    for (char_idx, byte) in ascii_content.bytes().filter(|byte| *byte != b'\n').enumerate() {
+    for (char_idx, byte) in ascii_content.lines().flat_map(str::bytes).enumerate() {
         let rgb_offset = char_idx * 3;
         output.extend_from_slice(&[byte, rgb_data[rgb_offset], rgb_data[rgb_offset + 1], rgb_data[rgb_offset + 2]]);
     }
@@ -148,7 +178,7 @@ pub(crate) fn encode_cframe(width: u32, height: u32, ascii_content: &str, rgb_da
         output.push(CFRAME_EXT_FLAG_HAS_BG);
         output.extend_from_slice(bg_rgb_data);
     }
-    output
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -167,6 +197,21 @@ mod tests {
 
     fn options() -> ConversionOptions {
         ConversionOptions {columns: Some(8), font_ratio: 1.0, ..ConversionOptions::default()}
+    }
+
+    #[test]
+    fn rejects_bad_grids_and_payloads() {
+        let image = DynamicImage::new_rgb8(1, 1);
+        for ratio in [0., f32::NAN, f32::INFINITY, f32::MAX] {
+            assert!(image_to_frame(&image, &ConversionOptions {font_ratio: ratio, ..Default::default()}).is_err());
+        }
+        let mut frame = ImageFrame {width: 2, height: 1, text: "AB\r\n".into(), rgb: vec![0; 6]};
+        assert_eq!(frame.try_cframe_bytes().unwrap().len(), 16);
+        frame.rgb.pop();
+        assert!(frame.try_cframe_bytes().is_err());
+        frame.width = u32::MAX;
+        frame.height = u32::MAX;
+        assert!(frame.try_cframe_bytes().is_err());
     }
 
     #[test]

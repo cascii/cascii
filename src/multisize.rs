@@ -262,10 +262,14 @@ impl<'a> MultiSizeArchive<'a> {
     pub fn frame(&self, columns: u32, frame: u32) -> Result<StoredFrame> {
         let variant = self.manifest.variant(columns)?;
         ensure!(frame < self.manifest.frame_count, "frame is out of range");
-        let variant_index = self.manifest.variants.iter().position(|item| item.columns == columns).unwrap();
-        let entry = &self.entries[frame as usize * self.manifest.variants.len() + variant_index];
+        let variant_index = self.manifest.variants.iter().position(|item| item.columns == columns).context("missing variant")?;
+        let index = (frame as usize).checked_mul(self.manifest.variants.len()).and_then(|n| n.checked_add(variant_index)).context("frame index overflow")?;
+        let entry = self.entries.get(index).context("missing frame index entry")?;
         let start = usize::try_from(entry.offset)?;
-        decode_frame_payload(&self.payload[start..start + entry.length as usize], columns, variant.rows[frame as usize], entry.color)
+        let end = start.checked_add(usize::try_from(entry.length)?).context("frame offset overflow")?;
+        let bytes = self.payload.get(start..end).context("invalid frame offset")?;
+        let rows = *variant.rows.get(frame as usize).context("missing frame dimensions")?;
+        decode_frame_payload(bytes, columns, rows, entry.color)
     }
 }
 
