@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
+use crate::video::check_cancel;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs;
@@ -7,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-use crate::{background_fit_optimized, render, BgFitQuality, CancelToken, Cancelled, CellColorMode, OutputMode, Progress};
+use crate::{background_fit_optimized, render, BgFitQuality, CancelToken, ConversionOptions, CellColorMode, OutputMode, Progress};
 
 /// Intermediate representation of one converted ASCII frame
 pub(crate) struct AsciiFrameData {
@@ -66,12 +67,6 @@ pub(crate) fn background_analysis_for_mode(ascii_chars: &[u8], cell_color_mode: 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn image_to_ascii_frame_data(img_path: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: Option<u32>, ascii_chars: &[u8], cell_color_mode: CellColorMode, bg_fit_quality: BgFitQuality) -> Result<AsciiFrameData> {
-    let background_analysis = background_analysis_for_mode(ascii_chars, cell_color_mode, bg_fit_quality)?;
-    image_to_ascii_frame_data_with_analysis(img_path, font_ratio, threshold, bg_threshold, columns, ascii_chars, cell_color_mode, bg_fit_quality, background_analysis.as_ref())
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn image_to_ascii_frame_data_with_analysis(img_path: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: Option<u32>, ascii_chars: &[u8], cell_color_mode: CellColorMode, bg_fit_quality: BgFitQuality, background_analysis: Option<&BackgroundAnalysisContext>) -> Result<AsciiFrameData> {
     match cell_color_mode {
         CellColorMode::ForegroundOnly => {
@@ -107,24 +102,7 @@ pub(crate) fn image_to_ascii_frame_data_with_analysis(img_path: &Path, font_rati
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn convert_image_to_ascii(img_path: &Path, out_txt: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: Option<u32>, ascii_chars: &[u8], output_mode: &OutputMode, cell_color_mode: CellColorMode, bg_fit_quality: BgFitQuality) -> Result<()> {
-    match output_mode {
-        OutputMode::TextOnly => {
-            let ascii_string = image_to_ascii_string(img_path, font_ratio, threshold, columns, ascii_chars)?;
-            fs::write(out_txt, ascii_string).with_context(|| format!("writing {}", out_txt.display()))?;
-        }
-        OutputMode::ColorOnly => {
-            let frame = image_to_ascii_frame_data(img_path, font_ratio, threshold, bg_threshold, columns, ascii_chars, cell_color_mode, bg_fit_quality)?;
-            let cframe_path = out_txt.with_extension("cframe");
-            write_frame_cframe(&frame, &cframe_path)?;
-        }
-        OutputMode::TextAndColor => {
-            let frame = image_to_ascii_frame_data(img_path, font_ratio, threshold, bg_threshold, columns, ascii_chars, cell_color_mode, bg_fit_quality)?;
-            fs::write(out_txt, &frame.ascii_text).with_context(|| format!("writing {}", out_txt.display()))?;
-            let cframe_path = out_txt.with_extension("cframe");
-            write_frame_cframe(&frame, &cframe_path)?;
-        }
-    }
-    Ok(())
+    convert_image_to_ascii_with_analysis(img_path, out_txt, font_ratio, threshold, bg_threshold, columns, ascii_chars, output_mode, cell_color_mode, bg_fit_quality, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -134,14 +112,11 @@ fn convert_image_to_ascii_with_analysis(img_path: &Path, out_txt: &Path, font_ra
             let ascii_string = image_to_ascii_string(img_path, font_ratio, threshold, columns, ascii_chars)?;
             fs::write(out_txt, ascii_string).with_context(|| format!("writing {}", out_txt.display()))?;
         }
-        OutputMode::ColorOnly => {
+        OutputMode::ColorOnly | OutputMode::TextAndColor => {
             let frame = image_to_ascii_frame_data_with_analysis(img_path, font_ratio, threshold, bg_threshold, columns, ascii_chars, cell_color_mode, bg_fit_quality, background_analysis)?;
-            let cframe_path = out_txt.with_extension("cframe");
-            write_frame_cframe(&frame, &cframe_path)?;
-        }
-        OutputMode::TextAndColor => {
-            let frame = image_to_ascii_frame_data_with_analysis(img_path, font_ratio, threshold, bg_threshold, columns, ascii_chars, cell_color_mode, bg_fit_quality, background_analysis)?;
-            fs::write(out_txt, &frame.ascii_text).with_context(|| format!("writing {}", out_txt.display()))?;
+            if matches!(output_mode, OutputMode::TextAndColor) {
+                fs::write(out_txt, &frame.ascii_text).with_context(|| format!("writing {}", out_txt.display()))?;
+            }
             let cframe_path = out_txt.with_extension("cframe");
             write_frame_cframe(&frame, &cframe_path)?;
         }
@@ -334,14 +309,18 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 
 // Hashes all files in parallel without retaining their bytes; on a hash match the candidate and representative are
 // re-read (page-cache hot from the hashing pass) to confirm byte equality before declaring a duplicate.
-fn dedup_buckets(pngs: &[PathBuf]) -> DedupPlan {
-    let hashes: Vec<Option<u64>> = pngs.par_iter().map(|path| fs::read(path).ok().map(|bytes| hash_bytes(&bytes))).collect();
+fn dedup_buckets(pngs: &[PathBuf], cancel: Option<&CancelToken>) -> Result<DedupPlan> {
+    let hashes = pngs.par_iter().map(|path| {
+        check_cancel(cancel)?;
+        Ok(fs::read(path).ok().map(|bytes| hash_bytes(&bytes)))
+    }).collect::<Result<Vec<_>>>()?;
 
     let mut representatives = Vec::new();
     let mut duplicates = Vec::new();
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
 
     for (idx, hash) in hashes.into_iter().enumerate() {
+        check_cancel(cancel)?;
         let Some(hash) = hash else {
             representatives.push(idx);
             continue;
@@ -356,7 +335,7 @@ fn dedup_buckets(pngs: &[PathBuf]) -> DedupPlan {
         }
     }
 
-    DedupPlan { representatives, duplicates }
+    Ok(DedupPlan { representatives, duplicates })
 }
 
 fn matching_representative(pngs: &[PathBuf], bucket: &[usize], idx: usize) -> Option<usize> {
@@ -392,151 +371,78 @@ fn copy_duplicate_outputs(dst_dir: &Path, pngs: &[PathBuf], duplicate_idx: usize
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(crate) fn convert_directory_parallel(src_dir: &Path, dst_dir: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, keep_images: bool, ascii_chars: &[u8], output_mode: &OutputMode, cell_color_mode: CellColorMode, bg_fit_quality: BgFitQuality, cancel: Option<&CancelToken>) -> Result<usize> {
-    convert_directory_parallel_with_progress(src_dir, dst_dir, font_ratio, threshold, bg_threshold, keep_images, ascii_chars, output_mode, cell_color_mode, bg_fit_quality, None::<fn(usize, usize)>, cancel)
+pub(crate) enum Reporter<'a> {
+    Basic(Option<&'a (dyn Fn(usize, usize) + Sync)>),
+    Detailed(&'a (dyn Fn(Progress) + Sync)),
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_directory_parallel_with_progress<F: Fn(usize, usize) + Send + Sync>(src_dir: &Path, dst_dir: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, keep_images: bool, ascii_chars: &[u8], output_mode: &OutputMode, cell_color_mode: CellColorMode, bg_fit_quality: BgFitQuality, progress_callback: Option<F>, cancel: Option<&CancelToken>) -> Result<usize> {
-    convert_directory_parallel_with_progress_at_columns(src_dir, dst_dir, font_ratio, threshold, bg_threshold, None, keep_images, ascii_chars, output_mode, cell_color_mode, bg_fit_quality, progress_callback, cancel)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_directory_parallel_optimized_with_progress<F: Fn(usize, usize) + Send + Sync>(src_dir: &Path, dst_dir: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: u32, keep_images: bool, ascii_chars: &[u8], output_mode: &OutputMode, bg_fit_quality: BgFitQuality, progress_callback: Option<F>, cancel: Option<&CancelToken>) -> Result<usize> {
-    let _ = columns;
-    convert_directory_parallel_with_progress_at_columns(src_dir, dst_dir, font_ratio, threshold, bg_threshold, None, keep_images, ascii_chars, output_mode, CellColorMode::FitForegroundBackgroundOptimized, bg_fit_quality, progress_callback, cancel)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_directory_parallel_with_progress_at_columns<F: Fn(usize, usize) + Send + Sync>(src_dir: &Path, dst_dir: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: Option<u32>, keep_images: bool, ascii_chars: &[u8], output_mode: &OutputMode, cell_color_mode: CellColorMode, bg_fit_quality: BgFitQuality, progress_callback: Option<F>, cancel: Option<&CancelToken>) -> Result<usize> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
-    fs::create_dir_all(dst_dir)?;
-    let mut pngs: Vec<PathBuf> = WalkDir::new(src_dir).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()).map(|e| e.into_path()).filter(|p| p.extension().map(|e| e == "png").unwrap_or(false)).collect();
-    crate::sort_frames(&mut pngs);
-
-    let total = pngs.len();
-    let completed = Arc::new(AtomicUsize::new(0));
-    let background_analysis = background_analysis_for_mode(ascii_chars, cell_color_mode, bg_fit_quality)?;
-    let dedup_plan = dedup_buckets(&pngs);
-
-    dedup_plan.representatives.par_iter().try_for_each(|&idx| -> Result<()> {
-        if cancel.is_some_and(|c| c.is_cancelled()) {
-            return Err(Cancelled.into());
-        }
-        let img_path = &pngs[idx];
-        let file_stem = file_stem_str(img_path)?;
-        let out_txt = dst_dir.join(format!("{}.txt", file_stem));
-        convert_image_to_ascii_with_analysis(img_path, &out_txt, font_ratio, threshold, bg_threshold, columns, ascii_chars, output_mode, cell_color_mode, bg_fit_quality, background_analysis.as_ref())?;
-
-        // Update progress
-        let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(ref callback) = progress_callback {
-            callback(current, total);
-        }
-
-        Ok(())
-    })?;
-
-    dedup_plan.duplicates.par_iter().try_for_each(|&(duplicate_idx, representative_idx)| -> Result<()> {
-        if cancel.is_some_and(|c| c.is_cancelled()) {
-            return Err(Cancelled.into());
-        }
-        copy_duplicate_outputs(dst_dir, &pngs, duplicate_idx, representative_idx, output_mode)?;
-
-        let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Some(ref callback) = progress_callback {
-            callback(current, total);
-        }
-
-        Ok(())
-    })?;
-
-    // Only the in-place extraction directory owns disposable intermediates.
-    // A separate input directory contains caller-owned original images.
-    if !keep_images && fs::canonicalize(src_dir)? == fs::canonicalize(dst_dir)? {
-        for img_path in &pngs {
-            fs::remove_file(img_path)?;
+impl Reporter<'_> {
+    pub(crate) fn phase(&self, event: Progress) {
+        if let Self::Detailed(callback) = self {
+            callback(event);
         }
     }
-
-    Ok(total)
 }
 
-/// Internal function for directory conversion with detailed Progress reporting
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_directory_parallel_with_detailed_progress<F: Fn(Progress) + Send + Sync>(src_dir: &Path, dst_dir: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, keep_images: bool, ascii_chars: &[u8], output_mode: &OutputMode, cell_color_mode: CellColorMode, bg_fit_quality: BgFitQuality, progress_callback: &F, cancel: Option<&CancelToken>) -> Result<usize> {
-    convert_directory_parallel_with_detailed_progress_at_columns(src_dir, dst_dir, font_ratio, threshold, bg_threshold, None, keep_images, ascii_chars, output_mode, cell_color_mode, bg_fit_quality, progress_callback, cancel)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_directory_parallel_optimized_with_detailed_progress<F: Fn(Progress) + Send + Sync>(src_dir: &Path, dst_dir: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: u32, keep_images: bool, ascii_chars: &[u8], output_mode: &OutputMode, bg_fit_quality: BgFitQuality, progress_callback: &F, cancel: Option<&CancelToken>) -> Result<usize> {
-    let _ = columns;
-    convert_directory_parallel_with_detailed_progress_at_columns(src_dir, dst_dir, font_ratio, threshold, bg_threshold, None, keep_images, ascii_chars, output_mode, CellColorMode::FitForegroundBackgroundOptimized, bg_fit_quality, progress_callback, cancel)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn convert_directory_parallel_with_detailed_progress_at_columns<F: Fn(Progress) + Send + Sync>(src_dir: &Path, dst_dir: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: Option<u32>, keep_images: bool, ascii_chars: &[u8], output_mode: &OutputMode, cell_color_mode: CellColorMode, bg_fit_quality: BgFitQuality, progress_callback: &F, cancel: Option<&CancelToken>) -> Result<usize> {
+pub(crate) fn run_directory(src_dir: &Path, dst_dir: &Path, options: &ConversionOptions, columns: Option<u32>, keep_images: bool, reporter: &Reporter<'_>, cancel: Option<&CancelToken>) -> Result<usize> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
 
+    check_cancel(cancel)?;
+    let ascii_chars = options.ascii_chars.as_bytes();
+    options.validate_output_ramp()?;
     fs::create_dir_all(dst_dir)?;
     let mut pngs: Vec<PathBuf> = WalkDir::new(src_dir).min_depth(1).max_depth(1).into_iter().filter_map(|e| e.ok()).map(|e| e.into_path()).filter(|p| p.extension().map(|e| e == "png").unwrap_or(false)).collect();
     crate::sort_frames(&mut pngs);
 
     let total = pngs.len();
-    let completed = Arc::new(AtomicUsize::new(0));
-    let last_reported_percent = Arc::new(AtomicUsize::new(0));
-    let background_analysis = background_analysis_for_mode(ascii_chars, cell_color_mode, bg_fit_quality)?;
-    let dedup_plan = dedup_buckets(&pngs);
+    let completed = AtomicUsize::new(0);
+    let last_percent = AtomicUsize::new(0);
+    let background_analysis = background_analysis_for_mode(ascii_chars, options.cell_color_mode, options.bg_fit_quality)?;
+    let dedup_plan = dedup_buckets(&pngs, cancel)?;
+    reporter.phase(Progress::converting_frames(0, total));
 
-    // Report initial progress
-    progress_callback(Progress::converting_frames(0, total));
+    let report = |current: usize| match reporter {
+        Reporter::Basic(Some(callback)) => callback(current, total),
+        Reporter::Basic(None) => {}
+        Reporter::Detailed(callback) => {
+            let percent = current.saturating_mul(100) / total;
+            if last_percent.fetch_max(percent, Ordering::Relaxed) < percent || current == total {
+                callback(Progress::converting_frames(current, total));
+            }
+        }
+    };
+    let finished = || {
+        let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
+        // Deliver the final count after both parallel stages have joined.
+        if current < total {
+            report(current);
+        }
+    };
 
     dedup_plan.representatives.par_iter().try_for_each(|&idx| -> Result<()> {
-        if cancel.is_some_and(|c| c.is_cancelled()) {
-            return Err(Cancelled.into());
-        }
+        check_cancel(cancel)?;
         let img_path = &pngs[idx];
-        let file_stem = file_stem_str(img_path)?;
-        let out_txt = dst_dir.join(format!("{}.txt", file_stem));
-        convert_image_to_ascii_with_analysis(img_path, &out_txt, font_ratio, threshold, bg_threshold, columns, ascii_chars, output_mode, cell_color_mode, bg_fit_quality, background_analysis.as_ref())?;
-
-        // Update progress - throttle to only report every 1% change
-        let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
-        let current_percent = current.checked_mul(100).and_then(|value| value.checked_div(total)).unwrap_or(0);
-        let last_percent = last_reported_percent.load(Ordering::Relaxed);
-
-        // Only report if percentage changed (throttle to ~100 updates max)
-        if current_percent > last_percent || current == total {
-            last_reported_percent.store(current_percent, Ordering::Relaxed);
-            progress_callback(Progress::converting_frames(current, total));
-        }
-
+        let out_txt = dst_dir.join(format!("{}.txt", file_stem_str(img_path)?));
+        convert_image_to_ascii_with_analysis(
+            img_path, &out_txt, options.font_ratio, options.luminance, options.resolve_bg_threshold(),
+            columns, ascii_chars, &options.output_mode, options.cell_color_mode, options.bg_fit_quality,
+            background_analysis.as_ref(),
+        )?;
+        finished();
         Ok(())
     })?;
 
     dedup_plan.duplicates.par_iter().try_for_each(|&(duplicate_idx, representative_idx)| -> Result<()> {
-        if cancel.is_some_and(|c| c.is_cancelled()) {
-            return Err(Cancelled.into());
-        }
-        copy_duplicate_outputs(dst_dir, &pngs, duplicate_idx, representative_idx, output_mode)?;
-
-        let current = completed.fetch_add(1, Ordering::Relaxed) + 1;
-        let current_percent = current.checked_mul(100).and_then(|value| value.checked_div(total)).unwrap_or(0);
-        let last_percent = last_reported_percent.load(Ordering::Relaxed);
-
-        if current_percent > last_percent || current == total {
-            last_reported_percent.store(current_percent, Ordering::Relaxed);
-            progress_callback(Progress::converting_frames(current, total));
-        }
-
+        check_cancel(cancel)?;
+        copy_duplicate_outputs(dst_dir, &pngs, duplicate_idx, representative_idx, &options.output_mode)?;
+        finished();
         Ok(())
     })?;
 
+    if total > 0 {
+        report(total);
+    }
+    check_cancel(cancel)?;
     // Only the in-place extraction directory owns disposable intermediates.
     // A separate input directory contains caller-owned original images.
     if !keep_images && fs::canonicalize(src_dir)? == fs::canonicalize(dst_dir)? {
@@ -568,9 +474,21 @@ mod tests {
         token.cancel(); // pre-cancel so the very first frame bails out
 
         // Keep images so cleanup does not affect the cancellation assertion.
-        let err = convert_directory_parallel(dir.path(), dir.path(), 0.5, 20, 20, true, b" .:-=+*#%@", &OutputMode::TextOnly, CellColorMode::ForegroundOnly, BgFitQuality::Fidelity, Some(&token)).expect_err("a pre-cancelled token should make conversion fail");
+        let err = run_directory(dir.path(), dir.path(), &ConversionOptions::default(), None, true, &Reporter::Basic(None), Some(&token)).expect_err("a pre-cancelled token should make conversion fail");
 
         assert!(crate::is_cancelled_error(&err), "expected Cancelled, got: {err}");
+    }
+
+    #[test]
+    fn cancellation_from_final_callback_preserves_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("frame_0001.png");
+        image::RgbImage::new(8, 8).save(&png).unwrap();
+        let token = CancelToken::new();
+        let reporter = Reporter::Basic(Some(&|_, _| token.cancel()));
+        let err = run_directory(dir.path(), dir.path(), &ConversionOptions::default(), None, false, &reporter, Some(&token)).unwrap_err();
+        assert!(crate::is_cancelled_error(&err));
+        assert!(png.exists());
     }
 
     #[test]
@@ -581,7 +499,7 @@ mod tests {
             image::RgbImage::from_pixel(8, 8, image::Rgb([200, 200, 200])).save(&path).unwrap();
         }
 
-        let total = convert_directory_parallel(dir.path(), dir.path(), 0.5, 20, 20, true, b" .:-=+*#%@", &OutputMode::TextOnly, CellColorMode::ForegroundOnly, BgFitQuality::Fidelity, None).expect("conversion without a token should succeed");
+        let total = run_directory(dir.path(), dir.path(), &ConversionOptions::default(), None, true, &Reporter::Basic(None), None).expect("conversion without a token should succeed");
 
         assert_eq!(total, 3);
     }
@@ -596,7 +514,7 @@ mod tests {
         fs::write(&paths[2], b"red").unwrap();
         fs::write(&paths[3], b"red").unwrap();
 
-        let plan = dedup_buckets(&paths);
+        let plan = dedup_buckets(&paths, None).unwrap();
 
         assert_eq!(plan.representatives, vec![0, 1]);
         assert_eq!(plan.duplicates, vec![(2, 0), (3, 0)]);
@@ -614,22 +532,13 @@ mod tests {
 
         let last_progress = Arc::new(AtomicUsize::new(0));
         let progress = Arc::clone(&last_progress);
-        let total = convert_directory_parallel_with_progress(
-            src.path(),
-            dst.path(),
-            0.5,
-            20,
-            20,
-            true,
-            b" .:-=+*#%@",
-            &OutputMode::TextAndColor,
-            CellColorMode::ForegroundOnly,
-            BgFitQuality::Fidelity,
-            Some(move |current, _total| {
-                progress.store(current, Ordering::SeqCst);
-            }),
-            None,
-        )
+        let options = ConversionOptions::default().with_output_mode(OutputMode::TextAndColor);
+        let total = run_directory(src.path(), dst.path(), &options, None, true, &Reporter::Basic(Some(&move |current, _total| {
+            if current == 1 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            progress.store(current, Ordering::SeqCst);
+        })), None)
         .expect("deduplicated conversion should succeed");
 
         assert_eq!(total, 4);
@@ -730,7 +639,7 @@ mod tests {
 
     #[test]
     fn erase_cframe_text_preserves_background() {
-        let text = ascii_content_for(2, 1, &[b'A', b'B']);
+        let text = ascii_content_for(2, 1, b"AB");
         let rgb = vec![10, 20, 30, 40, 50, 60];
         let bg = vec![100, 110, 120, 130, 140, 150];
         let tmp = NamedTempFile::new().unwrap();
@@ -746,7 +655,7 @@ mod tests {
 
     #[test]
     fn erase_cframe_background_preserves_text_and_foreground() {
-        let text = ascii_content_for(2, 1, &[b'A', b'B']);
+        let text = ascii_content_for(2, 1, b"AB");
         let rgb = vec![10, 20, 30, 40, 50, 60];
         let bg = vec![100, 110, 120, 130, 140, 150];
         let tmp = NamedTempFile::new().unwrap();
