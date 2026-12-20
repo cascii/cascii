@@ -70,12 +70,12 @@ fn metal_threshold_quadrants_and_empty_ramp() -> Result<()> {
             let cpu = background_fit_optimized::background_analysis_context(ramp, quality)?;
             for (foreground, background) in [(0, 0), (128, 128), (128, 129), (129, 128), (255, 255)] {
                 let image = RgbImage::from_pixel(32, 24, image::Rgb([128, 128, 128]));
-                let reference = background_fit_optimized::fit_rgb_to_ascii_with_context(image.clone(), 0.7, foreground, background, Some(8), &cpu)?;
-                let actual = fit_rgb_to_ascii_with_context(image, 0.7, foreground, background, Some(8), &gpu)?;
+                let reference = background_fit_optimized::fit_rgb_to_ascii_with_context(&image, 0.7, foreground, background, Some(8), &cpu)?;
+                let actual = fit_rgb_to_ascii_with_context(&image, 0.7, foreground, background, Some(8), &gpu)?;
                 assert_eq!(frame_bytes(&reference), frame_bytes(&actual));
             }
             let image = RgbImage::new(1, 1);
-            assert!(fit_rgb_to_ascii_with_context(image, 0.7, 0, 0, Some(0), &gpu).is_err());
+            assert!(fit_rgb_to_ascii_with_context(&image, 0.7, 0, 0, Some(0), &gpu).is_err());
         }
     }
     Ok(())
@@ -107,8 +107,8 @@ fn metal_animation_comparison() -> Result<()> {
         let mut previous: Option<(Vec<u8>, Vec<u8>)> = None;
         for (index, path) in paths.iter().enumerate() {
             let image = image::open(path)?.to_rgb8();
-            let cpu_fit = || background_fit_optimized::fit_rgb_to_ascii_with_context(image.clone(), scenario.font_ratio, scenario.threshold, scenario.background_threshold, Some(scenario.columns), &cpu);
-            let gpu_fit = || fit_rgb_to_ascii_with_context(image.clone(), scenario.font_ratio, scenario.threshold, scenario.background_threshold, Some(scenario.columns), &gpu);
+            let cpu_fit = || background_fit_optimized::fit_rgb_to_ascii_with_context(&image, scenario.font_ratio, scenario.threshold, scenario.background_threshold, Some(scenario.columns), &cpu);
+            let gpu_fit = || fit_rgb_to_ascii_with_context(&image, scenario.font_ratio, scenario.threshold, scenario.background_threshold, Some(scenario.columns), &gpu);
             if index == 0 {
                 std::hint::black_box(cpu_fit()?);
                 std::hint::black_box(gpu_fit()?);

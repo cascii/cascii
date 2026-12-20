@@ -2,7 +2,7 @@
 //! scores. The original CPU arithmetic remains the compatibility reference.
 
 use anyhow::{anyhow, ensure, Context, Result};
-use image::{DynamicImage, RgbImage};
+use image::RgbImage;
 use objc2::{rc::{autoreleasepool, Retained}, runtime::ProtocolObject};
 use objc2_foundation::NSString;
 use objc2_metal::*;
@@ -101,16 +101,14 @@ pub(crate) fn background_analysis_context(ascii_chars: &[u8], quality: BgFitQual
     })
 }
 
-pub(crate) fn fit_rgb_to_ascii_with_context(mut image: RgbImage, font_ratio: f32, threshold: u8, background_threshold: u8, columns: Option<u32>, context: &MetalBackgroundContext) -> Result<AsciiFrameData> {
+pub(crate) fn fit_rgb_to_ascii_with_context(image: &RgbImage, font_ratio: f32, threshold: u8, background_threshold: u8, columns: Option<u32>, context: &MetalBackgroundContext) -> Result<AsciiFrameData> {
     let (width, height) = image.dimensions();
     ensure!(width > 0 && height > 0 && font_ratio.is_finite() && font_ratio > 0.0, "invalid Metal input dimensions or font ratio");
     let (columns, rows) = crate::frame::grid((width, height), Some(columns.unwrap_or(width)), font_ratio, 262_144)?;
     let cells = columns.checked_mul(rows).filter(|&cells| cells > 0 && cells <= 262_144).context("Metal grid must contain 1 to 262144 cells")?;
     let target_width = columns.checked_mul(context.cell_width).context("Metal image width overflow")?;
     let target_height = rows.checked_mul(context.cell_height).context("Metal image height overflow")?;
-    if image.dimensions() != (target_width, target_height) {
-        image = DynamicImage::ImageRgb8(image).resize_exact(target_width, target_height, image::imageops::FilterType::Triangle).to_rgb8();
-    }
+    let image = crate::convert::resize_for_fit(image, target_width, target_height);
 
     let mut bytes = autoreleasepool(|_| -> Result<Vec<u8>> {
         // One bounded submission at a time. Immutable atlas buffers can be

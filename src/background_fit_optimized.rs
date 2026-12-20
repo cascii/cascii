@@ -1,6 +1,6 @@
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use anyhow::{anyhow, Context, Result};
-use image::{DynamicImage, Rgb};
+use image::Rgb;
 use rayon::prelude::*;
 use std::path::Path;
 
@@ -12,6 +12,8 @@ const FONT_DATA: &[u8] = include_bytes!("../resources/DejaVuSansMono.ttf");
 #[derive(Debug)]
 pub(crate) struct OptimizedGlyph {
     pub(crate) byte: u8,
+    active: Vec<(u32, f32)>,
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) alpha: Vec<f32>,
     pub(crate) s_aa: f64,
     pub(crate) s_ab: f64,
@@ -67,11 +69,19 @@ pub(crate) fn background_analysis_context(ascii_chars: &[u8], quality: BgFitQual
         }
         let mean_alpha = sum_alpha / alpha.len().max(1) as f64;
         let determinant = s_aa * s_bb - s_ab * s_ab;
-        glyphs.push(OptimizedGlyph {byte, alpha, s_aa, s_ab, s_bb, determinant, degenerate: mean_alpha <= 1e-6 || mean_alpha >= 1.0 - 1e-6 || determinant.abs() <= 1e-9});
+        glyphs.push(OptimizedGlyph {
+            byte,
+            active: crate::render::active_samples(&alpha),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            alpha, s_aa, s_ab, s_bb, determinant, degenerate: mean_alpha <= 1e-6 || mean_alpha >= 1.0 - 1e-6 || determinant.abs() <= 1e-9});
     }
 
     if glyphs.is_empty() {
-        glyphs.push(OptimizedGlyph {byte: b' ', alpha: vec![0.0; (cell_width * cell_height) as usize], s_aa: 0.0, s_ab: 0.0, s_bb: (cell_width * cell_height) as f64, determinant: 0.0, degenerate: true});
+        glyphs.push(OptimizedGlyph {
+            byte: b' ',
+            active: Vec::new(),
+            #[cfg(all(feature = "metal", target_os = "macos"))]
+            alpha: vec![0.0; (cell_width * cell_height) as usize], s_aa: 0.0, s_ab: 0.0, s_bb: (cell_width * cell_height) as f64, determinant: 0.0, degenerate: true});
     }
 
     Ok(OptimizedBackgroundAnalysisContext {glyphs, cell_width, cell_height})
@@ -83,17 +93,15 @@ pub(crate) fn fit_image_to_ascii_with_cell_backgrounds(image_path: &Path, font_r
 }
 
 pub(crate) fn fit_image_to_ascii_with_cell_backgrounds_with_context(image_path: &Path, font_ratio: f32, threshold: u8, background_threshold: u8, columns: Option<u32>, context: &OptimizedBackgroundAnalysisContext) -> Result<AsciiFrameData> {
-    let image = image::open(image_path).with_context(|| format!("opening {}", image_path.display()))?.to_rgb8();
-    fit_rgb_to_ascii_with_context(image, font_ratio, threshold, background_threshold, columns, context)
+    let image = image::open(image_path).with_context(|| format!("opening {}", image_path.display()))?.into_rgb8();
+    fit_rgb_to_ascii_with_context(&image, font_ratio, threshold, background_threshold, columns, context)
 }
 
-pub(crate) fn fit_rgb_to_ascii_with_context(mut image: image::RgbImage, font_ratio: f32, threshold: u8, background_threshold: u8, columns: Option<u32>, context: &OptimizedBackgroundAnalysisContext) -> Result<AsciiFrameData> {
+pub(crate) fn fit_rgb_to_ascii_with_context(image: &image::RgbImage, font_ratio: f32, threshold: u8, background_threshold: u8, columns: Option<u32>, context: &OptimizedBackgroundAnalysisContext) -> Result<AsciiFrameData> {
     let (width_chars, height_chars) = crate::frame::grid(image.dimensions(), columns, font_ratio, i32::MAX as u64 / (3 * u64::from(context.cell_width) * u64::from(context.cell_height)))?;
     let target_width = width_chars * context.cell_width;
     let target_height = height_chars * context.cell_height;
-    if image.dimensions() != (target_width, target_height) {
-        image = DynamicImage::ImageRgb8(image).resize_exact(target_width, target_height, image::imageops::FilterType::Triangle).to_rgb8();
-    }
+    let image = crate::convert::resize_for_fit(image, target_width, target_height);
 
     let rows: Vec<ConvertedRow> = (0..height_chars).into_par_iter().map(|row| convert_row(&image, row, width_chars, threshold, background_threshold, context)).collect();
 
@@ -195,10 +203,8 @@ pub(crate) fn fit_colors(patch: &[Rgb<u8>], glyph: &OptimizedGlyph, average_rgb:
     }
 
     let mut sum_alpha_pixel = [0.0f64; 3];
-    for (pixel, &value) in patch.iter().zip(&glyph.alpha) {
-        if value == 0.0 {
-            continue;
-        }
+    for &(index, value) in &glyph.active {
+        let pixel = &patch[index as usize];
         let alpha = value as f64;
         sum_alpha_pixel[0] += alpha * pixel[0] as f64;
         sum_alpha_pixel[1] += alpha * pixel[1] as f64;

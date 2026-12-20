@@ -1,6 +1,6 @@
 use ab_glyph::{FontRef, PxScale, ScaleFont};
 use anyhow::{anyhow, Context, Result};
-use image::{DynamicImage, Rgb};
+use image::Rgb;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command as ProcCommand;
@@ -16,8 +16,8 @@ static ANALYSIS_GLYPH_ATLAS_FAST: OnceLock<std::result::Result<GlyphAtlas, Strin
 
 /// Pre-rasterized bitmap for a single glyph
 struct GlyphBitmap {
-    /// Alpha coverage values, row-major, cell_width * cell_height entries
-    alpha: Vec<f32>,
+    /// Row-major nonzero samples for analysis only.
+    active: Vec<(u32, f32)>,
     /// Same coverage quantized to 0..=255 for integer blending in the renderer
     alpha_u8: Vec<u8>,
     s_aa: f64,
@@ -43,10 +43,26 @@ pub(crate) struct BackgroundAnalysisContext {
 }
 
 pub(crate) fn build_glyph_atlas(font_size: f32) -> Result<GlyphAtlas> {
-    build_glyph_atlas_with_stroke(font_size, 0.0)
+    build_atlas(font_size, 0.0, true)
 }
 
 pub(crate) fn build_glyph_atlas_with_stroke(font_size: f32, text_stroke_width: f32) -> Result<GlyphAtlas> {
+    build_atlas(font_size, text_stroke_width, false)
+}
+
+// Preserve raster order so the fitting sums retain their exact rounding.
+pub(crate) fn active_samples(alpha: &[f32]) -> Vec<(u32, f32)> {
+    let count = alpha.iter().filter(|&&value| value != 0.).count();
+    let mut samples = Vec::with_capacity(count);
+    for (index, &value) in alpha.iter().enumerate() {
+        if value != 0. {
+            samples.push((index as u32, value));
+        }
+    }
+    samples
+}
+
+fn build_atlas(font_size: f32, text_stroke_width: f32, analysis: bool) -> Result<GlyphAtlas> {
     use ab_glyph::Font;
 
     let font = FontRef::try_from_slice(FONT_DATA).map_err(|e| anyhow!("failed to load embedded font: {}", e))?;
@@ -100,7 +116,8 @@ pub(crate) fn build_glyph_atlas_with_stroke(font_size: f32, text_stroke_width: f
         let degenerate = mean_alpha <= 1e-6 || mean_alpha >= 1.0 - 1e-6 || det.abs() <= 1e-9;
         let alpha_u8 = alpha.iter().map(|value| (value * 255.0).round().clamp(0.0, 255.0) as u8).collect();
 
-        glyphs.insert(byte, GlyphBitmap {alpha, alpha_u8, s_aa, s_ab, s_bb, det, degenerate});
+        let active = if analysis { active_samples(&alpha) } else { Vec::new() };
+        glyphs.insert(byte, GlyphBitmap {active, alpha_u8, s_aa, s_ab, s_bb, det, degenerate});
     }
 
     Ok(GlyphAtlas {glyphs, cell_width, cell_height})
@@ -262,21 +279,17 @@ pub(crate) fn fit_image_to_ascii_with_cell_backgrounds(img_path: &Path, font_rat
 }
 
 pub(crate) fn fit_image_to_ascii_with_cell_backgrounds_with_context(img_path: &Path, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: Option<u32>, background_analysis: &BackgroundAnalysisContext) -> Result<AsciiFrameData> {
-    let img = image::open(img_path).with_context(|| format!("opening {}", img_path.display()))?.to_rgb8();
-    fit_rgb_to_ascii_with_context(img, font_ratio, threshold, bg_threshold, columns, background_analysis)
+    let img = image::open(img_path).with_context(|| format!("opening {}", img_path.display()))?.into_rgb8();
+    fit_rgb_to_ascii_with_context(&img, font_ratio, threshold, bg_threshold, columns, background_analysis)
 }
 
-pub(crate) fn fit_rgb_to_ascii_with_context(mut img: image::RgbImage, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: Option<u32>, background_analysis: &BackgroundAnalysisContext) -> Result<AsciiFrameData> {
+pub(crate) fn fit_rgb_to_ascii_with_context(img: &image::RgbImage, font_ratio: f32, threshold: u8, bg_threshold: u8, columns: Option<u32>, background_analysis: &BackgroundAnalysisContext) -> Result<AsciiFrameData> {
     let atlas = background_analysis.atlas;
 
-    let (orig_w, orig_h) = img.dimensions();
     let (width_chars, height_chars) = crate::frame::grid(img.dimensions(), columns, font_ratio, i32::MAX as u64 / (3 * u64::from(atlas.cell_width) * u64::from(atlas.cell_height)))?;
     let target_w = width_chars * atlas.cell_width;
     let target_h = height_chars * atlas.cell_height;
-    if target_w != orig_w || target_h != orig_h {
-        let dyn_img = DynamicImage::ImageRgb8(img);
-        img = dyn_img.resize_exact(target_w, target_h, image::imageops::FilterType::Triangle).to_rgb8();
-    }
+    let img = crate::convert::resize_for_fit(img, target_w, target_h);
 
     let cell_pixels = (atlas.cell_width * atlas.cell_height) as usize;
     let mut ascii_text = String::with_capacity((width_chars as usize + 1) * height_chars as usize);
@@ -379,10 +392,8 @@ fn fit_colors_for_glyph(patch: &[Rgb<u8>], glyph: &GlyphBitmap, avg_rgb: [u8; 3]
     }
 
     let mut s_ap = [0.0f64; 3];
-    for (pixel, &value) in patch.iter().zip(glyph.alpha.iter()) {
-        if value == 0.0 {
-            continue;
-        }
+    for &(index, value) in &glyph.active {
+        let pixel = &patch[index as usize];
         let a = value as f64;
         s_ap[0] += a * pixel[0] as f64;
         s_ap[1] += a * pixel[1] as f64;
