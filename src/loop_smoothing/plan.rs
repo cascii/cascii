@@ -15,12 +15,14 @@ pub struct LoopPlan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameOrigin {Original(usize),Bridge(usize)}
+pub(super) const MAX_REPAIRS: usize = 32;
+pub(super) const MAX_ADDED: usize = 240;
 const MAX_BRIDGE_FRAMES: usize=120;
 
 pub fn total_bridges(edit: &LoopPlan) -> usize {edit.repairs.iter().fold(edit.bridge_count,|total,repair|total.saturating_add(repair.frames))}
 
 pub fn validate_plan(count: usize, edit: &LoopPlan) -> anyhow::Result<()> {
-    if edit.before_frame_count!=count || edit.start>=edit.end || edit.end>=count || edit.bridge_count>MAX_BRIDGE_FRAMES || edit.repairs.len()>32 {anyhow::bail!("Loop edit no longer matches this collection");}
+    if edit.before_frame_count!=count || edit.start>=edit.end || edit.end>=count || edit.bridge_count>MAX_BRIDGE_FRAMES || edit.repairs.len()>MAX_REPAIRS {anyhow::bail!("Loop edit no longer matches this collection");}
     if edit.output==LoopSmoothOutput::InsertRepeat && !edit.repairs.is_empty() {anyhow::bail!("Internal repairs require a looping clip");}
     if edit.output==LoopSmoothOutput::RepairGaps && (edit.bridge_count!=0 || edit.start!=0 || edit.end+1!=count) {anyhow::bail!("Gap repair must retain the full animation without a closing bridge");}
     let mut previous=None;
@@ -28,7 +30,7 @@ pub fn validate_plan(count: usize, edit: &LoopPlan) -> anyhow::Result<()> {
         if repair.after_frame<edit.start || repair.after_frame>=edit.end || repair.frames>MAX_BRIDGE_FRAMES || previous.is_some_and(|index|repair.after_frame<=index) {anyhow::bail!("Invalid or duplicate internal transition repair");}
         previous=Some(repair.after_frame);
     }
-    if total_bridges(edit)>240 {anyhow::bail!("At most 240 generated frames are supported in one loop plan");}
+    if total_bridges(edit)>MAX_ADDED {anyhow::bail!("At most 240 generated frames are supported in one loop plan");}
     Ok(())
 }
 

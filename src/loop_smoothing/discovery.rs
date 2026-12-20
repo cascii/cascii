@@ -1,6 +1,7 @@
 //! Discover chronological loop ranges and internal seams without generating frames.
 use super::{LoopConfidence, LoopGapReport, LoopGap, LoopGapRepair, LoopSuggestion, LoopSuggestionKind, LoopSuggestionReport};
 use image::RgbImage;
+use super::plan::{MAX_REPAIRS, MAX_ADDED};
 use std::collections::BTreeSet;
 use super::{LoopControl, recommended_count};
 
@@ -52,6 +53,15 @@ struct Analysis<'a> {
     frames:&'a [Descriptor],adjacent:&'a [f64],prefix_motion:Vec<f64>,gaps:Vec<LoopGap>,typical:f64,fps:u32,
 }
 
+// A gap belongs to [start, end) when both of its frames are retained.
+fn too_many_repairs(gaps: &[LoopGap], start: usize, end: usize) -> bool {
+    if gaps.len() <= MAX_REPAIRS {
+        return false;
+    }
+    let low = gaps.partition_point(|gap| gap.after_frame < start);
+    gaps.get(low + MAX_REPAIRS).is_some_and(|gap| gap.after_frame < end)
+}
+
 impl Analysis<'_> {
     fn candidate(&self,start:usize,end:usize) -> LoopSuggestion {
         let count=self.frames.len();let retained=end-start+1;
@@ -66,7 +76,7 @@ impl Analysis<'_> {
         let motion=continuity(self.frames,start,end);
         let repairs=gaps.iter().take(33).map(|gap|LoopGapRepair {after_frame:gap.after_frame,frames:gap.suggested_frames}).collect::<Vec<_>>();
         let added=bridge_frames+gaps.iter().map(|gap|gap.suggested_frames).sum::<usize>();
-        let feasible=gaps.len()<=32 && added<=240;
+        let feasible=gaps.len() <= MAX_REPAIRS && added <= MAX_ADDED;
         let retention=retained as f64/count as f64;
         let seam_quality=1.0/(1.0+seam/normal.max(0.02)*0.5);
         let energy=(self.prefix_motion[end]-self.prefix_motion[start])/(end-start) as f64;
@@ -130,7 +140,11 @@ fn discover(frames: &[Descriptor], fps:u32, control:&LoopControl<'_>) -> Result<
     let mut pool=Vec::new();
     for (position,(start,end)) in ranges.into_iter().enumerate() {
         if position.is_multiple_of(32) {control.check().map_err(|error|error.to_string())?;}
-        let candidate=analysis.candidate(start,end);
+        // The whole sequence is always shown, even if it cannot be repaired.
+        if (start != 0 || end + 1 != count) && too_many_repairs(&analysis.gaps, start, end) {
+            continue;
+        }
+        let candidate = analysis.candidate(start, end);
         if candidate.feasible || candidate.kind==LoopSuggestionKind::Whole {pool.push(candidate);}
         if pool.len()>96 {
             pool.sort_by(|a,b|b.score.total_cmp(&a.score));
@@ -208,6 +222,16 @@ pub fn find_transition_gaps(frame_count:usize,fps:u32,mut frame:impl FnMut(usize
 mod tests {
     use super::*;
     use image::Rgb;
+
+    #[test]
+    fn pruning_counts_only_internal_gaps_and_allows_the_exact_limit() {
+        let gaps: Vec<_> = (0..35).map(|after_frame| LoopGap {
+            after_frame, difference: 1., normal_difference: 0., suggested_frames: 1,
+        }).collect();
+        assert!(!too_many_repairs(&gaps, 1, 33));
+        assert!(too_many_repairs(&gaps, 1, 34));
+        assert!(!too_many_repairs(&gaps, 3, 35));
+    }
 
     fn circle(count:usize) -> Vec<Descriptor> {
         (0..count).map(|index| {
