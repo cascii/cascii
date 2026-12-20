@@ -58,9 +58,6 @@ pub fn shift_cframe_bytes(data: &[u8], shift: ColorShift) -> Result<Vec<u8>> {
     if width == 0 || height == 0 {
         return Err(anyhow!("cframe dimensions must be non-zero"));
     }
-    if width == 0 || height == 0 {
-        return Err(anyhow!("cframe dimensions must be non-zero"));
-    }
 
     let cell_count = width.checked_mul(height).ok_or_else(|| anyhow!("cframe dimensions overflow"))?;
     let body_len = cell_count.checked_mul(CELL_SIZE).ok_or_else(|| anyhow!("cframe body size overflow"))?;

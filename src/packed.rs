@@ -78,7 +78,8 @@ where
         acc.checked_add(4).and_then(|value| value.checked_add(frame_len as usize)).ok_or_else(|| anyhow!("Packed cframe payload is too large"))
     })?;
 
-    let mut out = Vec::with_capacity(FULL_CFRAME_PACK_HEADER_SIZE + payload_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(FULL_CFRAME_PACK_HEADER_SIZE.checked_add(payload_len).context("Packed cframe payload is too large")?)?;
     out.extend_from_slice(FULL_CFRAME_PACK_MAGIC);
     out.extend_from_slice(&FULL_CFRAME_PACK_VERSION.to_le_bytes());
     out.extend_from_slice(&frame_count.to_le_bytes());
@@ -110,14 +111,14 @@ pub fn unpack_full_cframes(data: &[u8]) -> Result<FullCFramePack> {
     }
 
     let mut offset = FULL_CFRAME_PACK_HEADER_SIZE;
-    let mut frames = Vec::with_capacity(frame_count);
+    let mut frames = Vec::with_capacity(frame_count.min((data.len() - offset) / 4));
     for _ in 0..frame_count {
-        if offset + 4 > data.len() {
+        if data.len() - offset < 4 {
             return Err(anyhow!("packed cframe blob is truncated before a frame length"));
         }
         let frame_len = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap()) as usize;
         offset += 4;
-        if offset + frame_len > data.len() {
+        if data.len() - offset < frame_len {
             return Err(anyhow!("packed cframe blob is truncated inside a frame payload"));
         }
         frames.push(data[offset..offset + frame_len].to_vec());

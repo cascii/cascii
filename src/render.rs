@@ -270,14 +270,7 @@ pub(crate) fn fit_rgb_to_ascii_with_context(mut img: image::RgbImage, font_ratio
     let atlas = background_analysis.atlas;
 
     let (orig_w, orig_h) = img.dimensions();
-    let (width_chars, height_chars) = if let Some(cols) = columns {
-        let h = (orig_h as f32 / orig_w as f32 * cols as f32 * font_ratio).round() as u32;
-        (cols, h.max(1))
-    } else {
-        let h = (orig_h as f32 * font_ratio).round() as u32;
-        (orig_w, h.max(1))
-    };
-
+    let (width_chars, height_chars) = crate::frame::grid(img.dimensions(), columns, font_ratio, i32::MAX as u64 / (3 * u64::from(atlas.cell_width) * u64::from(atlas.cell_height)))?;
     let target_w = width_chars * atlas.cell_width;
     let target_h = height_chars * atlas.cell_height;
     if target_w != orig_w || target_h != orig_h {

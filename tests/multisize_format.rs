@@ -14,3 +14,17 @@ fn portable_codec_matches_the_shared_encoder_fixture() {
     assert!(asset.frame(55, 0).is_err());
     assert!(asset.frame(2, 4).is_err());
 }
+
+#[test]
+fn edited_public_index_and_metadata_fail_cleanly() {
+    let bytes = include_bytes!("fixtures/multisize.bin");
+    let mut asset = MultiSizeArchive::parse(bytes).unwrap();
+    let width = asset.manifest.variants[0].columns;
+    asset.manifest.variants[0].rows.clear();
+    assert!(asset.frame(width, 0).is_err());
+    let mut asset = MultiSizeArchive::parse(bytes).unwrap();
+    asset.entries[0].offset = u64::MAX;
+    assert!(asset.frame(width, 0).is_err());
+    asset.entries.clear();
+    assert!(asset.frame(width, 0).is_err());
+}

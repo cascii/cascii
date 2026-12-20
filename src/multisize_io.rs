@@ -1,5 +1,5 @@
 use crate::convert::{background_analysis_for_mode, decoded_image_to_frame};
-use crate::multisize::{write_archive, write_csv_frame, ColumnSizes, MultiSizeManifest, SizeVariant, StoredFrame, CSV_HEADER, MAX_FRAME_CELLS};
+use crate::multisize::{write_archive, write_csv_frame, ColumnSizes, MultiSizeManifest, SizeVariant, StoredFrame, CSV_HEADER};
 use crate::{AsciiConverter, Cancelled, CellColorMode, ConversionOptions, OutputMode, VideoOptions};
 use anyhow::{ensure, Context, Result};
 use rayon::prelude::*;
@@ -87,18 +87,18 @@ impl AsciiConverter {
             let preprocessed = if (is_image || is_directory) && options.video.preprocess_filter.is_some() {
                 Some(crate::preprocessing::preprocess_image_to_temp(path, options.video.preprocess_filter.as_deref().unwrap(), &self.ffmpeg_config)?)
             } else {None};
-            let decoded = image::open(preprocessed.as_ref().map_or(path.as_path(), |image| image.path())).with_context(|| format!("decoding {}", path.display()))?.to_rgb8();
+            let decoded = image::open(preprocessed.as_ref().map_or(path.as_path(), |image| image.path())).with_context(|| format!("decoding {}", path.display()))?.into_rgb8();
             let (width, height) = decoded.dimensions();
             ensure!(width > 0 && height > 0, "empty source image");
             // Width variants share this single decoded/preprocessed source. A
             // frame is the bounded batch; Rayon never retains the whole movie.
             let rows = manifest.variants.par_iter().map(|variant| -> Result<u32> {
                 self.check_multi_size_cancel()?;
-                let rows = ((height as f64 / width as f64 * variant.columns as f64 * options.conversion.font_ratio as f64).round() as u64).max(1);
-                let cells = rows.checked_mul(u64::from(variant.columns)).context("grid size overflow")?;
-                // Background fitting expands each cell into a glyph patch.
-                let cell_limit = if analysis_mode.fits_cell_backgrounds() {262_144} else {MAX_FRAME_CELLS};
-                ensure!(cells <= cell_limit && rows <= u32::MAX as u64, "requested grid is too large");
+                // Multi-size variants can resize concurrently. Keep their per-variant
+                // fitting budget separate from the single-image CPU limit.
+                if analysis_mode.fits_cell_backgrounds() {
+                    crate::frame::grid(decoded.dimensions(), Some(variant.columns), options.conversion.font_ratio, 262_144)?;
+                }
                 let frame = decoded_image_to_frame(&decoded, &options.conversion, variant.columns, analysis.as_ref())?;
                 let prefix = staging.path().join(format!("variants/{}/frame_{index:06}", variant.columns));
                 if text {fs::write(prefix.with_extension("txt"), &frame.ascii_text)?;}

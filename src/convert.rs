@@ -33,7 +33,7 @@ pub(crate) enum BackgroundAnalysisContext {
 pub(crate) fn decoded_image_to_frame(image: &image::RgbImage, options: &crate::ConversionOptions, columns: u32, analysis: Option<&BackgroundAnalysisContext>) -> Result<AsciiFrameData> {
     match analysis {
         None => {
-            let (ascii_text, width_chars, height_chars, rgb_colors) = crate::frame::rgb_image_to_ascii_with_colors(image.clone(), options.font_ratio, options.luminance, Some(columns), options.ascii_chars.as_bytes());
+            let (ascii_text, width_chars, height_chars, rgb_colors) = crate::frame::rgb_image_to_ascii_with_colors(std::borrow::Cow::Borrowed(image), options.font_ratio, options.luminance, Some(columns), options.ascii_chars.as_bytes())?;
             Ok(AsciiFrameData {ascii_text, width_chars, height_chars, rgb_colors, bg_rgb_colors: Vec::new()})
         }
         Some(BackgroundAnalysisContext::Legacy(context)) => render::fit_rgb_to_ascii_with_context(image.clone(), options.font_ratio, options.luminance, options.resolve_bg_threshold(), Some(columns), context),
@@ -84,7 +84,7 @@ pub(crate) fn image_to_ascii_frame_data_with_analysis(img_path: &Path, font_rati
             #[cfg(all(feature = "metal", target_os = "macos"))]
             {
                 if let Some(BackgroundAnalysisContext::Metal(context)) = background_analysis {
-                    let image = image::open(img_path).with_context(|| format!("opening {}", img_path.display()))?.to_rgb8();
+                    let image = image::open(img_path).with_context(|| format!("opening {}", img_path.display()))?.into_rgb8();
                     return crate::background_fit_metal::fit_rgb_to_ascii_with_context(image, font_ratio, threshold, bg_threshold, columns, context);
                 }
             }
@@ -107,13 +107,13 @@ pub(crate) fn convert_image_to_ascii(img_path: &Path, out_txt: &Path, font_ratio
         OutputMode::ColorOnly => {
             let frame = image_to_ascii_frame_data(img_path, font_ratio, threshold, bg_threshold, columns, ascii_chars, cell_color_mode, bg_fit_quality)?;
             let cframe_path = out_txt.with_extension("cframe");
-            write_frame_cframe(&frame, &cframe_path, cell_color_mode)?;
+            write_frame_cframe(&frame, &cframe_path)?;
         }
         OutputMode::TextAndColor => {
             let frame = image_to_ascii_frame_data(img_path, font_ratio, threshold, bg_threshold, columns, ascii_chars, cell_color_mode, bg_fit_quality)?;
             fs::write(out_txt, &frame.ascii_text).with_context(|| format!("writing {}", out_txt.display()))?;
             let cframe_path = out_txt.with_extension("cframe");
-            write_frame_cframe(&frame, &cframe_path, cell_color_mode)?;
+            write_frame_cframe(&frame, &cframe_path)?;
         }
     }
     Ok(())
@@ -129,37 +129,33 @@ fn convert_image_to_ascii_with_analysis(img_path: &Path, out_txt: &Path, font_ra
         OutputMode::ColorOnly => {
             let frame = image_to_ascii_frame_data_with_analysis(img_path, font_ratio, threshold, bg_threshold, columns, ascii_chars, cell_color_mode, bg_fit_quality, background_analysis)?;
             let cframe_path = out_txt.with_extension("cframe");
-            write_frame_cframe(&frame, &cframe_path, cell_color_mode)?;
+            write_frame_cframe(&frame, &cframe_path)?;
         }
         OutputMode::TextAndColor => {
             let frame = image_to_ascii_frame_data_with_analysis(img_path, font_ratio, threshold, bg_threshold, columns, ascii_chars, cell_color_mode, bg_fit_quality, background_analysis)?;
             fs::write(out_txt, &frame.ascii_text).with_context(|| format!("writing {}", out_txt.display()))?;
             let cframe_path = out_txt.with_extension("cframe");
-            write_frame_cframe(&frame, &cframe_path, cell_color_mode)?;
+            write_frame_cframe(&frame, &cframe_path)?;
         }
     }
     Ok(())
 }
 
-fn write_frame_cframe(frame: &AsciiFrameData, path: &Path, cell_color_mode: CellColorMode) -> Result<()> {
+fn write_frame_cframe(frame: &AsciiFrameData, path: &Path) -> Result<()> {
     let background = if frame.bg_rgb_colors.is_empty() {None} else {Some(frame.bg_rgb_colors.as_slice())};
-    if cell_color_mode == CellColorMode::FitForegroundBackgroundOptimized {
-        write_cframe_binary_buffered(frame.width_chars, frame.height_chars, &frame.ascii_text, &frame.rgb_colors, background, path)
-    } else {
-        write_cframe_binary(frame.width_chars, frame.height_chars, &frame.ascii_text, &frame.rgb_colors, background, path)
-    }
+    write_cframe_binary(frame.width_chars, frame.height_chars, &frame.ascii_text, &frame.rgb_colors, background, path)
 }
 
 pub(crate) fn image_to_ascii_string(img_path: &Path, font_ratio: f32, threshold: u8, columns: Option<u32>, ascii_chars: &[u8]) -> Result<String> {
-    let img = image::open(img_path).with_context(|| format!("opening {}", img_path.display()))?.to_rgb8();
-    Ok(crate::frame::rgb_image_to_ascii_with_colors(img, font_ratio, threshold, columns, ascii_chars).0)
+    let img = image::open(img_path).with_context(|| format!("opening {}", img_path.display()))?.into_rgb8();
+    Ok(crate::frame::rgb_image_to_ascii_with_colors(std::borrow::Cow::Owned(img), font_ratio, threshold, columns, ascii_chars)?.0)
 }
 
 /// Returns (ascii_string, width, height, rgb_bytes)
 /// rgb_bytes is a flat Vec<u8> with 3 bytes (R, G, B) per character, row-major order
 pub(crate) fn image_to_ascii_with_colors(img_path: &Path, font_ratio: f32, threshold: u8, columns: Option<u32>, ascii_chars: &[u8]) -> Result<(String, u32, u32, Vec<u8>)> {
-    let img = image::open(img_path).with_context(|| format!("opening {}", img_path.display()))?.to_rgb8();
-    Ok(crate::frame::rgb_image_to_ascii_with_colors(img, font_ratio, threshold, columns, ascii_chars))
+    let img = image::open(img_path).with_context(|| format!("opening {}", img_path.display()))?.into_rgb8();
+    crate::frame::rgb_image_to_ascii_with_colors(std::borrow::Cow::Owned(img), font_ratio, threshold, columns, ascii_chars)
 }
 
 pub(crate) use crate::frame::CFRAME_EXT_FLAG_HAS_BG;
@@ -187,42 +183,8 @@ pub enum CframeEraseLayer {
 /// Older readers that don't know about the extension still parse the body correctly and ignore the trailing bytes. New readers detect the extension
 /// by looking past the legacy body for the `flags` byte instead of inferring payload presence from total file length.
 pub(crate) fn write_cframe_binary(width: u32, height: u32, ascii_content: &str, rgb_data: &[u8], bg_rgb_data: Option<&[u8]>, path: &Path) -> Result<()> {
-    fs::write(path, crate::frame::encode_cframe(width, height, ascii_content, rgb_data, bg_rgb_data)).with_context(|| format!("writing cframe file {}", path.display()))
-}
-
-fn write_cframe_binary_buffered(width: u32, height: u32, ascii_content: &str, rgb_data: &[u8], bg_rgb_data: Option<&[u8]>, path: &Path) -> Result<()> {
-    let cell_count = (width * height) as usize;
-    if rgb_data.len() != cell_count * 3 {
-        return Err(anyhow!("invalid foreground payload: expected {} bytes, got {}", cell_count * 3, rgb_data.len()));
-    }
-    if let Some(background) = bg_rgb_data {
-        if background.len() != cell_count * 3 {
-            return Err(anyhow!("invalid background payload: expected {} bytes, got {}", cell_count * 3, background.len()));
-        }
-    }
-
-    let extension_size = bg_rgb_data.map_or(0, |background| 1 + background.len());
-    let mut output = Vec::with_capacity(8 + cell_count * 4 + extension_size);
-    output.extend_from_slice(&width.to_le_bytes());
-    output.extend_from_slice(&height.to_le_bytes());
-
-    let mut cell_index = 0usize;
-    for byte in ascii_content.bytes().filter(|byte| *byte != b'\n') {
-        if cell_index >= cell_count {
-            return Err(anyhow!("ASCII payload contains more than {} cells", cell_count));
-        }
-        let color_offset = cell_index * 3;
-        output.extend_from_slice(&[byte, rgb_data[color_offset], rgb_data[color_offset + 1], rgb_data[color_offset + 2]]);
-        cell_index += 1;
-    }
-    if cell_index != cell_count {
-        return Err(anyhow!("ASCII payload contains {} cells, expected {}", cell_index, cell_count));
-    }
-    if let Some(background) = bg_rgb_data {
-        output.push(CFRAME_EXT_FLAG_HAS_BG);
-        output.extend_from_slice(background);
-    }
-    fs::write(path, output).with_context(|| format!("writing cframe file {}", path.display()))
+    let bytes = crate::frame::try_encode_cframe(width, height, ascii_content, rgb_data, bg_rgb_data)?;
+    fs::write(path, bytes).with_context(|| format!("writing cframe file {}", path.display()))
 }
 
 /// Read a .cframe binary file into AsciiFrameData.
@@ -237,44 +199,26 @@ pub(crate) fn read_cframe_to_frame_data(path: &Path) -> Result<AsciiFrameData> {
 
     let width = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let height = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let expected_body = (width * height * 4) as usize;
-    let cell_count = (width * height) as usize;
+    anyhow::ensure!(width > 0 && height > 0, "cframe dimensions must be non-zero");
+    let cell_count = (width as usize).checked_mul(height as usize).context("cframe dimensions overflow")?;
+    let expected_body = cell_count.checked_mul(4).context("cframe body size overflow")?;
 
-    if data.len() < 8 + expected_body {
+    if data.len() - 8 < expected_body {
         return Err(anyhow!("cframe file truncated: expected {} body bytes, got {} in {}", expected_body, data.len() - 8, path.display()));
     }
 
     let mut ascii_text = String::with_capacity((width as usize + 1) * height as usize);
-    let mut rgb_colors = Vec::with_capacity((width * height * 3) as usize);
-    let mut bg_rgb_colors = Vec::new();
-
-    if width > 0 {
-        for row in data[8..8 + expected_body].chunks_exact(width as usize * 4) {
-            for cell in row.as_chunks::<4>().0 {
-                ascii_text.push(cell[0] as char);
-                rgb_colors.extend_from_slice(&cell[1..4]);
-            }
-            ascii_text.push('\n');
+    let mut rgb_colors = Vec::with_capacity(cell_count * 3);
+    for row in data[8..8 + expected_body].chunks_exact(width as usize * 4) {
+        for cell in row.as_chunks::<4>().0 {
+            anyhow::ensure!(cell[0].is_ascii() && !matches!(cell[0], b'\n' | b'\r'), "invalid cframe glyph in {}", path.display());
+            ascii_text.push(cell[0] as char);
+            rgb_colors.extend_from_slice(&cell[1..4]);
         }
-    } else {
-        for _ in 0..height {
-            ascii_text.push('\n');
-        }
+        ascii_text.push('\n');
     }
-
-    let ext_offset = 8 + expected_body;
-    let expected_bg_len = cell_count * 3;
-    if data.len() > ext_offset {
-        let trailing = data.len() - ext_offset;
-        if trailing > expected_bg_len && (data[ext_offset] & CFRAME_EXT_FLAG_HAS_BG) != 0 {
-            // New format: leading flag byte announces the bg payload.
-            let bg_start = ext_offset + 1;
-            bg_rgb_colors.extend_from_slice(&data[bg_start..bg_start + expected_bg_len]);
-        } else if trailing == expected_bg_len {
-            // Legacy bg-augmented format: exact bg-sized trailing block, no flag byte.
-            bg_rgb_colors.extend_from_slice(&data[ext_offset..ext_offset + expected_bg_len]);
-        }
-    }
+    let bg_rgb_colors = cframe_background_range(&data, 8 + expected_body, cell_count * 3)
+        .map(|range| data[range].to_vec()).unwrap_or_default();
 
     Ok(AsciiFrameData {ascii_text, width_chars: width, height_chars: height, rgb_colors, bg_rgb_colors})
 }
@@ -748,7 +692,7 @@ mod tests {
         let text = ascii_content_for(2, 1, &chars);
         let tmp = NamedTempFile::new().unwrap();
 
-        write_cframe_binary_buffered(2, 1, &text, &rgb, Some(&bg), tmp.path()).unwrap();
+        write_cframe_binary(2, 1, &text, &rgb, Some(&bg), tmp.path()).unwrap();
         let frame = read_cframe_to_frame_data(tmp.path()).unwrap();
 
         assert_eq!(frame.ascii_text, text);
