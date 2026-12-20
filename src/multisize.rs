@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 pub const MAX_COLUMNS: u32 = 4096;
 pub const MAX_VARIANTS: usize = 256;
+pub(crate) const MAX_FRAMES: u32 = 1_000_000;
 pub const MAX_FRAME_CELLS: u64 = 16_777_216;
 pub const ASSET_MAGIC: &[u8; 4] = b"CSMV";
 pub const ASSET_VERSION: u32 = 2;
@@ -85,7 +86,7 @@ pub struct MultiSizeManifest {
 impl MultiSizeManifest {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.format == "cascii-multisize" && (1..=ASSET_VERSION).contains(&self.schema_version), "unsupported multi-size asset format/version");
-        ensure!(self.frame_count > 0 && self.frame_count <= 1_000_000 && self.fps > 0 && self.fps <= 1000, "invalid frame count or FPS");
+        ensure!(self.frame_count > 0 && self.frame_count <= MAX_FRAMES && self.fps > 0 && self.fps <= 1000, "invalid frame count or FPS");
         ensure!(self.font_ratio.is_finite() && self.font_ratio > 0.0, "invalid font ratio");
         ensure!(self.text || self.color, "asset has no frame output");
         ensure!(!self.outputs.is_empty() && self.outputs.iter().all(|path| ["variants/", "frames.bin", "frames.json", "frames.csv"].contains(&path.as_str())), "invalid asset output locations");

@@ -3,7 +3,7 @@ use anyhow::{anyhow, Context, Result};
 use image::{DynamicImage, Rgb};
 use std::collections::HashMap;
 use std::path::Path;
-use std::process::{Command as ProcCommand, Stdio};
+use std::process::Command as ProcCommand;
 use std::sync::OnceLock;
 
 use crate::convert::AsciiFrameData;
@@ -51,6 +51,7 @@ pub(crate) fn build_glyph_atlas_with_stroke(font_size: f32, text_stroke_width: f
 
     let font = FontRef::try_from_slice(FONT_DATA).map_err(|e| anyhow!("failed to load embedded font: {}", e))?;
 
+    anyhow::ensure!(font_size.is_finite() && font_size > 0. && font_size <= 4096. && text_stroke_width.is_finite(), "invalid font size or stroke width");
     let scale = PxScale::from(font_size);
     let scaled_font = font.as_scaled(scale);
 
@@ -202,6 +203,7 @@ pub(crate) fn render_ascii_frame_into_rgb(frame: &AsciiFrameData, atlas: &GlyphA
             continue;
         }
 
+        if row >= frame.height_chars || col >= frame.width_chars {continue;}
         // Get color for this character
         let (r, g, b) = if use_colors && char_idx * 3 + 2 < frame.rgb_colors.len() {
             (frame.rgb_colors[char_idx * 3], frame.rgb_colors[char_idx * 3 + 1], frame.rgb_colors[char_idx * 3 + 2])
@@ -215,7 +217,7 @@ pub(crate) fn render_ascii_frame_into_rgb(frame: &AsciiFrameData, atlas: &GlyphA
         let y_end = (base_y + atlas.cell_height).min(pixel_h);
         let cell_cols = (x_end - base_x) as usize;
 
-        if char_idx * 3 + 2 < frame.bg_rgb_colors.len() {
+        if use_colors && char_idx * 3 + 2 < frame.bg_rgb_colors.len() {
             let bg = [frame.bg_rgb_colors[char_idx * 3], frame.bg_rgb_colors[char_idx * 3 + 1], frame.bg_rgb_colors[char_idx * 3 + 2]];
             for py in base_y..y_end {
                 let offset = ((py * pixel_w + base_x) * 3) as usize;
@@ -423,35 +425,26 @@ fn luminance(rgb: Rgb<u8>) -> u8 {
     ((2126 * rgb[0] as u32 + 7152 * rgb[1] as u32 + 722 * rgb[2] as u32) / 10000) as u8
 }
 
-pub(crate) fn spawn_ffmpeg_encoder(pixel_width: u32, pixel_height: u32, fps: u32, crf: u8, audio_path: Option<&Path>, output_path: &Path, ffmpeg_config: &FfmpegConfig) -> Result<std::process::Child> {
-    let size = format!("{}x{}", pixel_width, pixel_height);
-
-    let mut args: Vec<String> = vec!["-y".into(), "-loglevel".into(), "error".into(), "-f".into(), "rawvideo".into(), "-pix_fmt".into(), "rgb24".into(), "-s:v".into(), size, "-r".into(), fps.to_string(), "-i".into(), "pipe:0".into()];
-
+pub(crate) fn encoder_command(pixel_width: u32, pixel_height: u32, fps: u32, crf: u8, audio_path: Option<&Path>, config: &FfmpegConfig) -> ProcCommand {
+    let mut command = ProcCommand::new(config.ffmpeg_cmd());
+    command.args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s:v"])
+        .arg(format!("{pixel_width}x{pixel_height}")).arg("-r").arg(fps.to_string()).args(["-i", "pipe:0"]);
     if let Some(audio) = audio_path {
-        args.push("-i".into());
-        args.push(audio.to_str().unwrap_or("audio.mp3").to_string());
-        args.push("-c:a".into());
-        args.push("aac".into());
-        args.push("-b:a".into());
-        args.push("192k".into());
-        args.push("-shortest".into());
+        command.arg("-i").arg(audio).args(["-c:a", "aac", "-b:a", "192k", "-shortest"]);
     }
+    command.args(["-c:v", "libx264", "-crf"]).arg(crf.to_string())
+        .args(["-preset", "medium", "-g"]).arg(fps.to_string()).args(["-pix_fmt", "yuv420p"]);
+    command
+}
 
-    args.push("-c:v".into());
-    args.push("libx264".into());
-    args.push("-crf".into());
-    args.push(crf.to_string());
-    args.push("-preset".into());
-    args.push("medium".into());
-    args.push("-g".into());
-    args.push(fps.to_string());
-    args.push("-pix_fmt".into());
-    args.push("yuv420p".into());
-    args.push(output_path.to_str().ok_or_else(|| anyhow!("output path is not valid UTF-8"))?.to_string());
-
-    let child = ProcCommand::new(ffmpeg_config.ffmpeg_cmd()).args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().context("spawning ffmpeg encoder")?;
-    Ok(child)
+pub(crate) fn pixel_dimensions(frame: &AsciiFrameData, atlas: &GlyphAtlas) -> Result<(u32, u32)> {
+    let even = |cells: u32, size: u32| {
+        cells.checked_mul(size).and_then(|v| v.checked_add(v % 2)).filter(|&v| v > 0).context("invalid video dimensions")
+    };
+    let width = even(frame.width_chars, atlas.cell_width)?;
+    let height = even(frame.height_chars, atlas.cell_height)?;
+    width.checked_mul(height).and_then(|n| n.checked_mul(3)).filter(|&n| n as u64 <= isize::MAX as u64).context("video size overflow")?;
+    Ok((width, height))
 }
 
 #[cfg(test)]
@@ -464,6 +457,8 @@ mod tests {
         let frame = AsciiFrameData {ascii_text: " \n".to_string(), width_chars: 1, height_chars: 1, rgb_colors: Vec::new(), bg_rgb_colors: vec![255, 0, 0]};
         let mut buffer = Vec::new();
         render_ascii_frame_into_rgb(&frame, &atlas, false, &mut buffer);
+        assert!(buffer.iter().all(|&channel| channel == 0));
+        render_ascii_frame_into_rgb(&frame, &atlas, true, &mut buffer);
         assert!(buffer.chunks_exact(3).any(|pixel| pixel[0] > 200 && pixel[1] < 16 && pixel[2] < 16));
         Ok(())
     }
